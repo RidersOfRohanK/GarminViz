@@ -1,2 +1,5 @@
 /data/*
 /venv/*
+secrets.json
+strava.duckdb
+tokens.json
