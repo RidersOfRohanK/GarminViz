@@ -20,7 +20,7 @@ from typing import Any
 
 # ── Paths ─────────────────────────────────────────────────────
 
-DATA_DIR = Path("data")
+DATA_DIR = Path("../data/strava")
 RAW_DIR = DATA_DIR / "raw"
 
 RAW_ATHLETES = RAW_DIR / "athletes"

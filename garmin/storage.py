@@ -16,7 +16,7 @@ from pathlib import Path
 
 # ── Directory tree ─────────────────────────────────────────────────────────────
 
-DATA_DIR   = Path("../data")
+DATA_DIR = Path("../data")
 GARMIN_DIR = DATA_DIR / "garmin"
 
 RAW_DIR  = GARMIN_DIR / "raw" / "fit"       # *.fit input files (read-only in practice)
