@@ -2,16 +2,21 @@
 # Run this after every fetch to keep Parquet in sync with raw/.
 #
 # Tables produced:
-#   data/parquet/activities.parquet       — one row per detailed activity
-#   data/parquet/streams/YYYY-MM.parquet  — one file per calendar month
+#   data/strava/parquet/activities.parquet       — one row per detailed activity
+#   data/strava/parquet/streams/YYYY-MM.parquet  — one file per calendar month
 #
-# The athlete profile lives only in data/raw/athletes/athlete.json —
+# The athlete profile lives only in data/strava/raw/athletes/athlete.json —
 # a single-row Parquet adds overhead with no analytical benefit.
 
 from __future__ import annotations
 
+import sys
 from collections import defaultdict
 from pathlib import Path
+
+# Make the project root importable so the shared `schemas` package resolves
+# no matter where this script is invoked from.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -212,7 +217,7 @@ def build_activities_parquet() -> None:
         )
         return
 
-    new_table = _rows_to_table(new_rows, schemas.activities)
+    new_table = _rows_to_table(new_rows, schemas.strava_activities)
 
     if existing_ids:
         existing_table = pq.read_table(path)
@@ -250,7 +255,7 @@ def build_streams_parquet() -> None:
     total_new_rows = 0
     for month, rows in sorted(by_month.items()):
         month_path = STREAMS_DIR / f"{month}.parquet"
-        new_table = _rows_to_table(rows, schemas.streams)
+        new_table = _rows_to_table(rows, schemas.strava_streams)
 
         if month_path.exists():
             existing_table = pq.read_table(month_path)

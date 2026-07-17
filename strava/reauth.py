@@ -6,10 +6,13 @@
 import json
 import time
 import webbrowser
+from pathlib import Path
+
 import requests
 
-SECRETS_FILE = "secrets.json"
-TOKENS_FILE = "tokens.json"
+_HERE = Path(__file__).resolve().parent
+SECRETS_FILE = _HERE / "secrets.json"
+TOKENS_FILE = _HERE / "tokens.json"
 
 # Add activity:read_all if you also want private activities
 SCOPES = "read,activity:read_all,profile:read_all"

@@ -16,13 +16,13 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 import duckdb
 
-from storage import PARQ_DIR, ACTIVITIES_PATH, SESSIONS_PATH, LAPS_PATH, RECORDS_DIR
+from storage import GARMIN_DIR, ACTIVITIES_PATH, SESSIONS_PATH, LAPS_PATH, RECORDS_DIR
 
-DB_PATH = Path("garmin.duckdb")
+# Lives inside the Garmin data lane: data/garmin/garmin.duckdb
+DB_PATH = GARMIN_DIR / "garmin.duckdb"
 
 
 def _open(read_only: bool = False) -> duckdb.DuckDBPyConnection:

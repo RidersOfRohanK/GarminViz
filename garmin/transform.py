@@ -14,9 +14,14 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from collections import defaultdict
 from pathlib import Path
+
+# Make the project root importable so the shared `schemas` package resolves
+# no matter where this script is invoked from.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pandas as pd
 import pyarrow as pa
@@ -155,7 +160,7 @@ def build_activities(fits: list[DecodedFit]) -> pa.Table:
     seen: dict[str, dict] = {}
     for row in rows:
         seen[row["garmin_activity_id"]] = row
-    return _to_table(list(seen.values()), schemas.activities)
+    return _to_table(list(seen.values()), schemas.garmin_activities)
 
 
 def build_sessions(fits: list[DecodedFit]) -> pa.Table:
@@ -167,7 +172,7 @@ def build_sessions(fits: list[DecodedFit]) -> pa.Table:
             if key not in seen:
                 seen.add(key)
                 rows.append(s)
-    return _to_table(rows, schemas.sessions)
+    return _to_table(rows, schemas.garmin_sessions)
 
 
 def build_laps(fits: list[DecodedFit]) -> pa.Table:
@@ -179,7 +184,7 @@ def build_laps(fits: list[DecodedFit]) -> pa.Table:
             if key not in seen:
                 seen.add(key)
                 rows.append(lap)
-    return _to_table(rows, schemas.laps)
+    return _to_table(rows, schemas.garmin_laps)
 
 
 def build_records_by_month(fits: list[DecodedFit]) -> dict[tuple[int, int], pa.Table]:
@@ -208,7 +213,7 @@ def build_records_by_month(fits: list[DecodedFit]) -> dict[tuple[int, int], pa.T
     result = {}
     for (year, month), rows in buckets.items():
         rows.sort(key=lambda r: (r["garmin_activity_id"], r["timestamp"]))
-        result[(year, month)] = _to_table(rows, schemas.records)
+        result[(year, month)] = _to_table(rows, schemas.garmin_records)
 
     return result
 

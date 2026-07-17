@@ -12,13 +12,13 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 import duckdb
 
-from storage import PARQUET_DIR
+from storage import DATA_DIR, PARQUET_DIR
 
-DB_PATH = Path("strava.duckdb")
+# Lives inside the Strava data lane: data/strava/strava.duckdb
+DB_PATH = DATA_DIR / "strava.duckdb"
 
 # ── Connection ────────────────────────────────────────────────
 

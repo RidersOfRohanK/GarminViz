@@ -2,10 +2,14 @@
 
 import json
 import time
+from pathlib import Path
+
 import requests
 
-SECRETS_FILE = "secrets.json"
-TOKENS_FILE = "tokens.json"
+# Credentials live alongside this file, not in whatever CWD you run from.
+_HERE = Path(__file__).resolve().parent
+SECRETS_FILE = _HERE / "secrets.json"
+TOKENS_FILE = _HERE / "tokens.json"
 
 
 def _load_secrets() -> dict:

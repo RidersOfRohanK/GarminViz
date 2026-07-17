@@ -1,15 +1,15 @@
 # Raw JSON archive.
 #
 # Athlete profile — one mutable file, always overwritten on refresh:
-#   data/raw/athletes/athlete.json
+#   data/strava/raw/athletes/athlete.json
 #
 # Activities and streams — write-once, never modified:
-#   data/raw/activities/detail_<id>_<iso_ts>.json
-#   data/raw/streams/<activity_id>_<iso_ts>.json
+#   data/strava/raw/activities/detail_<id>_<iso_ts>.json
+#   data/strava/raw/streams/<activity_id>_<iso_ts>.json
 #
 # No-stream sentinels — written when an activity is confirmed to have no
 # stream data, preventing repeated fetch attempts:
-#   data/raw/streams/nostream_<activity_id>.json
+#   data/strava/raw/streams/nostream_<activity_id>.json
 
 from __future__ import annotations
 
@@ -19,8 +19,11 @@ from pathlib import Path
 from typing import Any
 
 # ── Paths ─────────────────────────────────────────────────────
+# File-relative so scripts work regardless of the current working directory.
 
-DATA_DIR = Path("../data/strava")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+DATA_DIR = PROJECT_ROOT / "data" / "strava"
 RAW_DIR = DATA_DIR / "raw"
 
 RAW_ATHLETES = RAW_DIR / "athletes"

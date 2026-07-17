@@ -1,5 +1,18 @@
-/data/*
-/venv/*
+# credentials
 secrets.json
-strava.duckdb
 tokens.json
+
+# data lanes (raw archives, parquet, duckdb all live under data/)
+/data/
+
+# databases (in case one ends up outside data/)
+*.duckdb
+
+# environments
+/venv/
+/.venv/
+__pycache__/
+
+# IDE cruft
+*.iml
+.idea/

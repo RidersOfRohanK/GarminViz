@@ -87,12 +87,6 @@ def rolling_mileage(
     -------
     pd.DataFrame
         Columns: date, daily, rolling_7d, rolling_28d, rolling_90d
-        • date       – calendar date of the activity day
-        • daily      – total distance that day (unit)
-        • rolling_7d  – sum of the preceding 7 days including today
-        • rolling_28d – sum of the preceding 28 days including today
-        • rolling_90d – sum of the preceding 90 days including today
-        All distance values rounded to 2 dp.
     """
     _validate(unit, sport_types)
     dist_expr = _DIST[unit]

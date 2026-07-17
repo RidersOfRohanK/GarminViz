@@ -1,11 +1,11 @@
 # fix_encodings.py
-# One-time migration: re-encode any cp1252 JSON files in data/raw/ as UTF-8.
+# One-time migration: re-encode any cp1252 JSON files in the raw archive as UTF-8.
 # Safe to run multiple times — skips files that are already valid UTF-8.
 
 from pathlib import Path
 import json
 
-RAW_DIR = Path("data/raw")
+from storage import RAW_DIR  # data/strava/raw — file-relative, CWD-safe
 
 
 def fix_encodings(dry_run: bool = False) -> None:

@@ -15,14 +15,17 @@ from __future__ import annotations
 from pathlib import Path
 
 # ── Directory tree ─────────────────────────────────────────────────────────────
+# File-relative so scripts work regardless of the current working directory.
 
-DATA_DIR = Path("../data")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+DATA_DIR   = PROJECT_ROOT / "data"
 GARMIN_DIR = DATA_DIR / "garmin"
 
 RAW_DIR  = GARMIN_DIR / "raw" / "fit"       # *.fit input files (read-only in practice)
 PARQ_DIR = GARMIN_DIR / "parquet"           # derived outputs
 META_DIR = PARQ_DIR / "_metadata"
-RECORDS_DIR = PARQ_DIR / "records"         # partitioned: year=YYYY/month=MM/
+RECORDS_DIR = PARQ_DIR / "records"          # partitioned: year=YYYY/month=MM/
 
 for _d in (RAW_DIR, PARQ_DIR, META_DIR, RECORDS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
