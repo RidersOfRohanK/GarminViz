@@ -4,7 +4,7 @@ import pyarrow as pa
 # One row per detailed Strava activity.
 
 activities = pa.schema(
-    [  # TODO - trim fields we don't need (kudos/comment counts etc.)
+    [
         # identity
         pa.field("id", pa.int64()),
         pa.field("athlete_id", pa.int64()),
@@ -31,28 +31,23 @@ activities = pa.schema(
         pa.field("average_watts", pa.float32()),
         pa.field("weighted_average_watts", pa.int32()),
         pa.field("kilojoules", pa.float32()),
-        pa.field("device_watts", pa.bool_()),
         pa.field("average_heartrate", pa.float32()),
         pa.field("max_heartrate", pa.float32()),
         pa.field("suffer_score", pa.int32()),
         # flags
         pa.field("trainer", pa.bool_()),
-        pa.field("commute", pa.bool_()),
         pa.field("manual", pa.bool_()),
         pa.field("private", pa.bool_()),
-        pa.field("flagged", pa.bool_()),
+        # Null in all 778 activities today (no gear registered on Strava).
+        # Kept because it is the only possible source of shoe-mileage data:
+        # Garmin FIT files carry no gear info at all.
         pa.field("gear_id", pa.string()),
         # location
         pa.field("start_lat", pa.float64()),
         pa.field("start_lng", pa.float64()),
         pa.field("end_lat", pa.float64()),
         pa.field("end_lng", pa.float64()),
-        pa.field("location_city", pa.string()),
-        pa.field("location_state", pa.string()),
-        pa.field("location_country", pa.string()),
-        # counts
-        pa.field("kudos_count", pa.int32()),
-        pa.field("comment_count", pa.int32()),
+        # segment achievements (pr_count <= achievement_count)
         pa.field("pr_count", pa.int32()),
         pa.field("achievement_count", pa.int32()),
     ]
@@ -60,9 +55,14 @@ activities = pa.schema(
 
 # ── streams/YYYY-MM.parquet ────────────────────────────────────────────────────
 # One row per (activity, stream_type, index).
+#
+# Verified against all 625 raw stream payloads: 10 stream types occur
+# (time, distance, latlng, altitude, velocity_smooth, heartrate, cadence,
+# watts, moving, grade_smooth) and these 7 columns cover every one --
+# latlng splits into lat/lng, moving into the bool, the rest into value_float.
 
 streams = pa.schema(
-    [  # TODO - verify these against real stream payloads
+    [
         pa.field("activity_id", pa.int64()),
         pa.field("stream_type", pa.string()),
         pa.field("idx", pa.int32()),
