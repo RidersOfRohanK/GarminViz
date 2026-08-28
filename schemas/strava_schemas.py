@@ -1,7 +1,10 @@
 import pyarrow as pa
 
-schema = pa.schema(
-    [  # TODO - I don't need these
+# ── activities.parquet ─────────────────────────────────────────────────────────
+# One row per detailed Strava activity.
+
+activities = pa.schema(
+    [  # TODO - trim fields we don't need (kudos/comment counts etc.)
         # identity
         pa.field("id", pa.int64()),
         pa.field("athlete_id", pa.int64()),
@@ -52,5 +55,20 @@ schema = pa.schema(
         pa.field("comment_count", pa.int32()),
         pa.field("pr_count", pa.int32()),
         pa.field("achievement_count", pa.int32()),
+    ]
+)
+
+# ── streams/YYYY-MM.parquet ────────────────────────────────────────────────────
+# One row per (activity, stream_type, index).
+
+streams = pa.schema(
+    [  # TODO - verify these against real stream payloads
+        pa.field("activity_id", pa.int64()),
+        pa.field("stream_type", pa.string()),
+        pa.field("idx", pa.int32()),
+        pa.field("value_float", pa.float64()),
+        pa.field("lat", pa.float64()),
+        pa.field("lng", pa.float64()),
+        pa.field("moving", pa.bool_()),
     ]
 )
