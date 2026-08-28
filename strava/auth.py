@@ -6,10 +6,10 @@ from pathlib import Path
 
 import requests
 
-# Credentials live alongside this file, not in whatever CWD you run from.
+# Credentials live at the repo root, not in whatever CWD you run from.
 _HERE = Path(__file__).resolve().parent
-SECRETS_FILE = _HERE / "secrets.json"
-TOKENS_FILE = _HERE / "tokens.json"
+SECRETS_FILE = _HERE.parent / "secrets.json"
+TOKENS_FILE = _HERE.parent / "tokens.json"
 
 
 def _load_secrets() -> dict:

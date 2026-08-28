@@ -11,8 +11,8 @@ from pathlib import Path
 import requests
 
 _HERE = Path(__file__).resolve().parent
-SECRETS_FILE = _HERE / "secrets.json"
-TOKENS_FILE = _HERE / "tokens.json"
+SECRETS_FILE = _HERE.parent / "secrets.json"
+TOKENS_FILE = _HERE.parent / "tokens.json"
 
 # Add activity:read_all if you also want private activities
 SCOPES = "read,activity:read_all,profile:read_all"
