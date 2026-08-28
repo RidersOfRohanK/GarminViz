@@ -39,6 +39,7 @@ from storage import (
 
 # ── DataFrame helpers ──────────────────────────────────────────────────────────
 
+
 def _to_table(rows: list[dict], schema: pa.Schema) -> pa.Table:
     if not rows:
         return schema.empty_table()
@@ -65,6 +66,7 @@ def _atomic_write(table: pa.Table, dest: Path) -> None:
 
 # ── Activity-level summary builder ────────────────────────────────────────────
 
+
 def _build_activity_row(fit: DecodedFit) -> dict | None:
     """
     Derive a single activities row from sessions + records.
@@ -75,13 +77,13 @@ def _build_activity_row(fit: DecodedFit) -> dict | None:
 
     # Aggregate across all session messages for this file
     start_times = [s["start_time"] for s in fit.sessions if s["start_time"]]
-    end_times   = [s["end_time"]   for s in fit.sessions if s["end_time"]]
+    end_times = [s["end_time"] for s in fit.sessions if s["end_time"]]
 
     if not start_times:
         return None
 
     start = min(start_times)
-    end   = max(end_times) if end_times else None
+    end = max(end_times) if end_times else None
 
     # Prefer session-level totals; fall back to summing across sessions
     def _sum_field(field: str) -> float | None:
@@ -103,11 +105,11 @@ def _build_activity_row(fit: DecodedFit) -> dict | None:
     sport = fit.sessions[0].get("sport") if fit.sessions else None
 
     # HR / power aggregated from records for accuracy
-    hr_vals    = [r["heart_rate"] for r in fit.records if r.get("heart_rate") is not None]
-    power_vals = [r["power"]      for r in fit.records if r.get("power")      is not None]
+    hr_vals = [r["heart_rate"] for r in fit.records if r.get("heart_rate") is not None]
+    power_vals = [r["power"] for r in fit.records if r.get("power") is not None]
 
-    avg_hr    = sum(hr_vals)    / len(hr_vals)    if hr_vals    else None
-    max_hr    = max(hr_vals)                      if hr_vals    else None
+    avg_hr = sum(hr_vals) / len(hr_vals) if hr_vals else None
+    max_hr = max(hr_vals) if hr_vals else None
     avg_power = sum(power_vals) / len(power_vals) if power_vals else None
 
     # Ascent: sum positive altitude deltas from records
@@ -115,8 +117,7 @@ def _build_activity_row(fit: DecodedFit) -> dict | None:
     total_ascent = None
     if len(altitudes) > 1:
         total_ascent = sum(
-            max(0.0, altitudes[i] - altitudes[i - 1])
-            for i in range(1, len(altitudes))
+            max(0.0, altitudes[i] - altitudes[i - 1]) for i in range(1, len(altitudes))
         )
 
     # Calories: first session that has it
@@ -125,30 +126,37 @@ def _build_activity_row(fit: DecodedFit) -> dict | None:
         None,
     )
 
-    total_distance = _sum_field("total_distance_m") if "total_distance_m" in (fit.sessions[0] if fit.sessions else {}) else None
+    total_distance = (
+        _sum_field("total_distance_m")
+        if "total_distance_m" in (fit.sessions[0] if fit.sessions else {})
+        else None
+    )
     # sessions rows don't have total_distance_m yet — derive from the last records row
     if total_distance is None and fit.records:
-        distances = [r["distance"] for r in fit.records if r.get("distance") is not None]
+        distances = [
+            r["distance"] for r in fit.records if r.get("distance") is not None
+        ]
         total_distance = max(distances) if distances else None
 
     return {
         "garmin_activity_id": fit.garmin_activity_id,
-        "start_time":         start,
-        "end_time":           end,
-        "duration_sec":       (end - start) if end else None,
-        "sport":              sport,
-        "total_distance_m":   total_distance,
-        "total_ascent_m":     total_ascent,
-        "avg_hr":             avg_hr,
-        "max_hr":             max_hr,
-        "avg_power":          avg_power,
-        "normalized_power":   None,   # requires 30s rolling avg — not computed here
-        "calories":           calories,
-        "source_file_id":     fit.source_file_id,
+        "start_time": start,
+        "end_time": end,
+        "duration_sec": (end - start) if end else None,
+        "sport": sport,
+        "total_distance_m": total_distance,
+        "total_ascent_m": total_ascent,
+        "avg_hr": avg_hr,
+        "max_hr": max_hr,
+        "avg_power": avg_power,
+        "normalized_power": None,  # requires 30s rolling avg — not computed here
+        "calories": calories,
+        "source_file_id": fit.source_file_id,
     }
 
 
 # ── Public builders ────────────────────────────────────────────────────────────
+
 
 def build_activities(fits: list[DecodedFit]) -> pa.Table:
     rows = []
@@ -220,6 +228,7 @@ def build_records_by_month(fits: list[DecodedFit]) -> dict[tuple[int, int], pa.T
 
 # ── Write pipeline ─────────────────────────────────────────────────────────────
 
+
 def write_activities(table: pa.Table) -> None:
     _atomic_write(table, ACTIVITIES_PATH)
     print(f"  activities.parquet          {len(table):>8,} rows  → {ACTIVITIES_PATH}")
@@ -241,7 +250,9 @@ def write_records(partitions: dict[tuple[int, int], pa.Table]) -> int:
         dest = records_part_file(year, month)
         _atomic_write(table, dest)
         total += len(table)
-        print(f"  records/year={year}/month={month:02d}/  {len(table):>8,} rows  → {dest}")
+        print(
+            f"  records/year={year}/month={month:02d}/  {len(table):>8,} rows  → {dest}"
+        )
     return total
 
 
@@ -251,10 +262,10 @@ def build_and_write(fits: list[DecodedFit]) -> dict:
     Returns row-count summary dict (used in run manifest).
     """
     print("\nBuilding tables…")
-    act_table  = build_activities(fits)
+    act_table = build_activities(fits)
     sess_table = build_sessions(fits)
     laps_table = build_laps(fits)
-    rec_parts  = build_records_by_month(fits)
+    rec_parts = build_records_by_month(fits)
 
     print("\nWriting Parquet…")
     write_activities(act_table)
@@ -264,7 +275,7 @@ def build_and_write(fits: list[DecodedFit]) -> dict:
 
     return {
         "activities": len(act_table),
-        "sessions":   len(sess_table),
-        "laps":       len(laps_table),
-        "records":    rec_rows,
+        "sessions": len(sess_table),
+        "laps": len(laps_table),
+        "records": rec_rows,
     }

@@ -17,7 +17,7 @@ class ValidationIssue:
     activity_id: str
     check: str
     detail: str
-    severity: str = "warning"   # 'warning' | 'error'
+    severity: str = "warning"  # 'warning' | 'error'
 
 
 @dataclass
@@ -37,7 +37,7 @@ class ValidationReport:
     def summary(self) -> dict:
         return {
             "total_issues": len(self.issues),
-            "errors":   sum(1 for i in self.issues if i.severity == "error"),
+            "errors": sum(1 for i in self.issues if i.severity == "error"),
             "warnings": sum(1 for i in self.issues if i.severity == "warning"),
         }
 
@@ -52,9 +52,9 @@ class ValidationReport:
 
 # ── Check functions ────────────────────────────────────────────────────────────
 
-_MAX_SUSTAINED_SPEED_MS = 10.0   # ~36 km/h walking threshold for flagging
-_LAT_BOUNDS  = (-90.0,  90.0)
-_LON_BOUNDS  = (-180.0, 180.0)
+_MAX_SUSTAINED_SPEED_MS = 10.0  # ~36 km/h walking threshold for flagging
+_LAT_BOUNDS = (-90.0, 90.0)
+_LON_BOUNDS = (-180.0, 180.0)
 _DURATION_TOLERANCE_SEC = 5
 
 
@@ -64,8 +64,9 @@ def _check_structural(fit: DecodedFit, report: ValidationReport) -> None:
 
     # Every decoded activity must have a garmin_activity_id
     if not aid:
-        report.error(fit.source_file_id, "missing_activity_id",
-                     "garmin_activity_id is empty")
+        report.error(
+            fit.source_file_id, "missing_activity_id", "garmin_activity_id is empty"
+        )
 
     # Activity must have ≥ 1 record
     if not fit.records:
@@ -76,11 +77,12 @@ def _check_structural(fit: DecodedFit, report: ValidationReport) -> None:
     for i in range(1, len(timestamps)):
         if timestamps[i] < timestamps[i - 1]:
             report.warn(
-                aid, "non_monotonic_timestamps",
+                aid,
+                "non_monotonic_timestamps",
                 f"timestamp regression at record index {i}: "
-                f"{timestamps[i - 1]} → {timestamps[i]}"
+                f"{timestamps[i - 1]} → {timestamps[i]}",
             )
-            break   # report once per activity
+            break  # report once per activity
 
 
 def _check_gps(fit: DecodedFit, report: ValidationReport) -> None:
@@ -102,18 +104,20 @@ def _check_gps(fit: DecodedFit, report: ValidationReport) -> None:
     sustained_count = sum(1 for s in speeds if s > _MAX_SUSTAINED_SPEED_MS)
     if sustained_count > 3:
         report.warn(
-            aid, "high_speed",
-            f"{sustained_count} record(s) with speed > {_MAX_SUSTAINED_SPEED_MS} m/s"
+            aid,
+            "high_speed",
+            f"{sustained_count} record(s) with speed > {_MAX_SUSTAINED_SPEED_MS} m/s",
         )
 
     # Flag distance regressions
     distances = [r["distance"] for r in fit.records if r.get("distance") is not None]
     for i in range(1, len(distances)):
-        if distances[i] < distances[i - 1] - 0.1:   # 10 cm tolerance
+        if distances[i] < distances[i - 1] - 0.1:  # 10 cm tolerance
             report.warn(
-                aid, "distance_regression",
+                aid,
+                "distance_regression",
                 f"cumulative distance decreased at record {i}: "
-                f"{distances[i - 1]:.1f} → {distances[i]:.1f} m"
+                f"{distances[i - 1]:.1f} → {distances[i]:.1f} m",
             )
             break
 
@@ -124,33 +128,36 @@ def _check_time_consistency(fit: DecodedFit, report: ValidationReport) -> None:
 
     for i, sess in enumerate(fit.sessions):
         start = sess.get("start_time")
-        end   = sess.get("end_time")
+        end = sess.get("end_time")
         elapsed = sess.get("total_elapsed_time")
 
         if start and end and elapsed:
             actual_dur = end - start
             if abs(actual_dur - elapsed) > _DURATION_TOLERANCE_SEC:
                 report.warn(
-                    aid, "duration_mismatch",
+                    aid,
+                    "duration_mismatch",
                     f"session {i}: end-start={actual_dur}s vs "
                     f"total_elapsed_time={elapsed}s "
-                    f"(diff={abs(actual_dur - elapsed)}s)"
+                    f"(diff={abs(actual_dur - elapsed)}s)",
                 )
 
     # Check overall activity time span against record span
     rec_ts = [r["timestamp"] for r in fit.records if r.get("timestamp") is not None]
     if rec_ts and fit.sessions:
         sess_start = min(s["start_time"] for s in fit.sessions if s.get("start_time"))
-        rec_start  = min(rec_ts)
+        rec_start = min(rec_ts)
         if abs(rec_start - sess_start) > 60:
             report.warn(
-                aid, "session_record_start_gap",
+                aid,
+                "session_record_start_gap",
                 f"session start={sess_start} vs first record={rec_start} "
-                f"(gap={abs(rec_start - sess_start)}s)"
+                f"(gap={abs(rec_start - sess_start)}s)",
             )
 
 
 # ── Public entry point ─────────────────────────────────────────────────────────
+
 
 def validate(fits: list[DecodedFit]) -> ValidationReport:
     """

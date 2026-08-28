@@ -87,6 +87,7 @@ def _safe_str(val) -> str | None:
 
 # ── Intermediate struct ────────────────────────────────────────────────────────
 
+
 @dataclass
 class DecodedFit:
     """All decoded messages from a single FIT file, normalised to spec units."""
@@ -110,6 +111,7 @@ class DecodedFit:
 
 
 # ── Internal message extractors ────────────────────────────────────────────────
+
 
 def _extract_garmin_id(messages: dict, file_stem: str) -> str:
     """
@@ -141,18 +143,20 @@ def _extract_sessions(messages: dict, aid: str, source_file_id: str) -> list[dic
         total_elapsed = _safe_int(mesg.get("total_elapsed_time"))
         end = (start + total_elapsed) if (start and total_elapsed) else None
 
-        rows.append({
-            "garmin_activity_id":  aid,
-            "start_time":          start,
-            "end_time":            end,
-            "sport":               _safe_str(mesg.get("sport")),
-            "sub_sport":           _safe_str(mesg.get("sub_sport")),
-            "trigger":             _safe_str(mesg.get("trigger")),
-            "device_id":           _safe_str(mesg.get("device_index")),
-            "total_elapsed_time":  total_elapsed,
-            "total_timer_time":    _safe_int(mesg.get("total_timer_time")),
-            "source_file_id":      source_file_id,
-        })
+        rows.append(
+            {
+                "garmin_activity_id": aid,
+                "start_time": start,
+                "end_time": end,
+                "sport": _safe_str(mesg.get("sport")),
+                "sub_sport": _safe_str(mesg.get("sub_sport")),
+                "trigger": _safe_str(mesg.get("trigger")),
+                "device_id": _safe_str(mesg.get("device_index")),
+                "total_elapsed_time": total_elapsed,
+                "total_timer_time": _safe_int(mesg.get("total_timer_time")),
+                "source_file_id": source_file_id,
+            }
+        )
     return rows
 
 
@@ -163,18 +167,20 @@ def _extract_laps(messages: dict, aid: str, source_file_id: str) -> list[dict]:
         duration = _safe_int(mesg.get("total_elapsed_time"))
         end = (start + duration) if (start and duration) else None
 
-        rows.append({
-            "garmin_activity_id": aid,
-            "lap_index":          idx,
-            "start_time":         start,
-            "end_time":           end,
-            "lap_distance_m":     _safe_float(mesg.get("total_distance")),
-            "lap_duration_sec":   duration,
-            "avg_hr":             _safe_float(mesg.get("avg_heart_rate")),
-            "max_hr":             _safe_float(mesg.get("max_heart_rate")),
-            "avg_power":          _safe_float(mesg.get("avg_power")),
-            "source_file_id":     source_file_id,
-        })
+        rows.append(
+            {
+                "garmin_activity_id": aid,
+                "lap_index": idx,
+                "start_time": start,
+                "end_time": end,
+                "lap_distance_m": _safe_float(mesg.get("total_distance")),
+                "lap_duration_sec": duration,
+                "avg_hr": _safe_float(mesg.get("avg_heart_rate")),
+                "max_hr": _safe_float(mesg.get("max_heart_rate")),
+                "avg_power": _safe_float(mesg.get("avg_power")),
+                "source_file_id": source_file_id,
+            }
+        )
     return rows
 
 
@@ -197,23 +203,26 @@ def _extract_records(messages: dict, aid: str, source_file_id: str) -> list[dict
             lat = _safe_float(raw_lat)
             lon = _safe_float(raw_lon)
 
-        rows.append({
-            "garmin_activity_id": aid,
-            "timestamp":          ts,
-            "lat":                lat,
-            "lon":                lon,
-            "altitude":           _safe_float(mesg.get("altitude")),
-            "heart_rate":         _safe_int(mesg.get("heart_rate")),
-            "cadence":            _safe_int(mesg.get("cadence")),
-            "power":              _safe_int(mesg.get("power")),
-            "speed":              _safe_float(mesg.get("speed")),
-            "distance":           _safe_float(mesg.get("distance")),
-            "source_file_id":     source_file_id,
-        })
+        rows.append(
+            {
+                "garmin_activity_id": aid,
+                "timestamp": ts,
+                "lat": lat,
+                "lon": lon,
+                "altitude": _safe_float(mesg.get("altitude")),
+                "heart_rate": _safe_int(mesg.get("heart_rate")),
+                "cadence": _safe_int(mesg.get("cadence")),
+                "power": _safe_int(mesg.get("power")),
+                "speed": _safe_float(mesg.get("speed")),
+                "distance": _safe_float(mesg.get("distance")),
+                "source_file_id": source_file_id,
+            }
+        )
     return rows
 
 
 # ── Public decode function ─────────────────────────────────────────────────────
+
 
 def decode_fit(file_path: Path) -> DecodedFit:
     """
@@ -234,12 +243,12 @@ def decode_fit(file_path: Path) -> DecodedFit:
 
     messages, errors = decoder.read(
         apply_scale_and_offset=True,
-        convert_datetimes_to_dates=True,   # get Python datetimes
-        convert_types_to_strings=True,     # sport='running' not sport=1
+        convert_datetimes_to_dates=True,  # get Python datetimes
+        convert_types_to_strings=True,  # sport='running' not sport=1
         enable_crc_check=True,
         expand_sub_fields=True,
         expand_components=True,
-        merge_heart_rates=True,            # splice HR from hr_mesgs → records
+        merge_heart_rates=True,  # splice HR from hr_mesgs → records
     )
 
     aid = _extract_garmin_id(messages, source_file_id)

@@ -25,6 +25,7 @@ from validate import validate
 
 # ── Decode stage ───────────────────────────────────────────────────────────────
 
+
 def ingest_fit_files(
     paths: list[Path],
     fail_fast: bool = False,
@@ -53,25 +54,31 @@ def ingest_fit_files(
                 # SDK surfaced non-fatal errors — log and continue
                 for e in fit.errors:
                     print(f"\n    ⚠  SDK warning: {e}", end="")
-                error_log.append({
-                    "file": str(path),
-                    "activity_id": fit.garmin_activity_id,
-                    "sdk_errors": [str(e) for e in fit.errors],
-                    "fatal": False,
-                })
+                error_log.append(
+                    {
+                        "file": str(path),
+                        "activity_id": fit.garmin_activity_id,
+                        "sdk_errors": [str(e) for e in fit.errors],
+                        "fatal": False,
+                    }
+                )
 
             fits.append(fit)
-            print(f"  ✓  (sessions={len(fit.sessions)}, laps={len(fit.laps)}, records={len(fit.records)})")
+            print(
+                f"  ✓  (sessions={len(fit.sessions)}, laps={len(fit.laps)}, records={len(fit.records)})"
+            )
 
         except Exception as exc:
             print(f"  ✗  {exc}")
-            error_log.append({
-                "file": str(path),
-                "activity_id": None,
-                "error": str(exc),
-                "traceback": traceback.format_exc(),
-                "fatal": True,
-            })
+            error_log.append(
+                {
+                    "file": str(path),
+                    "activity_id": None,
+                    "error": str(exc),
+                    "traceback": traceback.format_exc(),
+                    "fatal": True,
+                }
+            )
             if fail_fast:
                 raise
 
@@ -79,6 +86,7 @@ def ingest_fit_files(
 
 
 # ── Manifest writer ────────────────────────────────────────────────────────────
+
 
 def _write_manifest(
     run_id: str,
@@ -90,20 +98,21 @@ def _write_manifest(
     pipeline_version: str = "1.0.0",
 ) -> None:
     manifest = {
-        "run_id":            run_id,
-        "timestamp":         int(time.time()),
-        "input_file_count":  input_count,
+        "run_id": run_id,
+        "timestamp": int(time.time()),
+        "input_file_count": input_count,
         "output_row_counts": row_counts,
-        "validation":        validation_summary,
-        "decode_errors":     error_log,
-        "elapsed_sec":       round(elapsed_sec, 2),
-        "pipeline_version":  pipeline_version,
+        "validation": validation_summary,
+        "decode_errors": error_log,
+        "elapsed_sec": round(elapsed_sec, 2),
+        "pipeline_version": pipeline_version,
     }
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(f"\n  Manifest → {MANIFEST_PATH}")
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
+
 
 def run(
     paths: list[Path],
@@ -127,7 +136,9 @@ def run(
 
     fatal_count = sum(1 for e in error_log if e["fatal"])
     if fatal_count:
-        print(f"\n  ⚠  {fatal_count} file(s) failed to decode (see manifest for details)")
+        print(
+            f"\n  ⚠  {fatal_count} file(s) failed to decode (see manifest for details)"
+        )
 
     print(f"\n  Decoded: {len(fits)} / {len(paths)} files successfully")
 
@@ -153,22 +164,22 @@ def run(
     elapsed = time.perf_counter() - t0
 
     # ── Stage 6: Manifest ──────────────────────────────────────
-    _write_manifest(run_id, len(paths), row_counts, error_log, validation_summary, elapsed)
+    _write_manifest(
+        run_id, len(paths), row_counts, error_log, validation_summary, elapsed
+    )
 
     # ── Summary ────────────────────────────────────────────────
     print(f"\n── Done  ({elapsed:.1f}s) ──")
     print(f"   Activities : {row_counts.get('activities', 0):,}")
-    print(f"   Sessions   : {row_counts.get('sessions',   0):,}")
-    print(f"   Laps       : {row_counts.get('laps',       0):,}")
-    print(f"   Records    : {row_counts.get('records',    0):,}")
+    print(f"   Sessions   : {row_counts.get('sessions', 0):,}")
+    print(f"   Laps       : {row_counts.get('laps', 0):,}")
+    print(f"   Records    : {row_counts.get('records', 0):,}")
     if fatal_count:
         print(f"   ⚠  {fatal_count} file(s) failed (see manifest)")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Garmin FIT → Parquet pipeline"
-    )
+    parser = argparse.ArgumentParser(description="Garmin FIT → Parquet pipeline")
     parser.add_argument(
         "--dry-run",
         action="store_true",

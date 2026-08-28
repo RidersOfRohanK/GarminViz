@@ -38,7 +38,9 @@ def fix_encodings(dry_run: bool = False) -> None:
             errors.append(path)
             continue
 
-        print(f"  {'[dry run] would convert' if dry_run else 'converting'}  {path.relative_to(RAW_DIR)}")
+        print(
+            f"  {'[dry run] would convert' if dry_run else 'converting'}  {path.relative_to(RAW_DIR)}"
+        )
         converted.append(path)
 
         if not dry_run:
@@ -56,7 +58,12 @@ def fix_encodings(dry_run: bool = False) -> None:
 
 if __name__ == "__main__":
     import argparse
+
     parser = argparse.ArgumentParser(description="Re-encode raw JSON files as UTF-8")
-    parser.add_argument("--dry-run", action="store_true", help="Report what would change without writing")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report what would change without writing",
+    )
     args = parser.parse_args()
     fix_encodings(dry_run=args.dry_run)

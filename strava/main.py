@@ -15,7 +15,7 @@ from db import conn
 from storage import PROJECT_ROOT, get_athlete as get_cached_athlete
 
 
-# ── Claude export ─────────────────────
+# ── Claude export ─────────────────────────────────────────────
 
 # Anchored to the repo root so the export lands in the same place no matter
 # which directory you invoke from.
@@ -111,7 +111,8 @@ def print_summary(athlete: dict) -> None:
     print("\n── Last 10 activities ────────────────────────────────")
     try:
         conn.sql(
-            "SELECT start_date_local::DATE AS date, sport_type,name,distance_mi,pace_min_per_km,average_heartrate FROM activities_clean WHERE sport_type = 'Run' ORDER BY start_date_local DESC LIMIT 10;").show()
+            "SELECT start_date_local::DATE AS date, sport_type,name,distance_mi,pace_min_per_km,average_heartrate FROM activities_clean WHERE sport_type = 'Run' ORDER BY start_date_local DESC LIMIT 10;"
+        ).show()
     except Exception as e:
         print(f"  (could not load recent activities: {e})")
 

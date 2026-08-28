@@ -32,25 +32,26 @@ for _stream in (sys.stdout, sys.stderr):
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-DATA_DIR   = PROJECT_ROOT / "data"
+DATA_DIR = PROJECT_ROOT / "data"
 GARMIN_DIR = DATA_DIR / "garmin"
 
-RAW_DIR  = GARMIN_DIR / "raw" / "fit"       # *.fit input files (read-only in practice)
-PARQ_DIR = GARMIN_DIR / "parquet"           # derived outputs
+RAW_DIR = GARMIN_DIR / "raw" / "fit"  # *.fit input files (read-only in practice)
+PARQ_DIR = GARMIN_DIR / "parquet"  # derived outputs
 META_DIR = PARQ_DIR / "_metadata"
-RECORDS_DIR = PARQ_DIR / "records"          # partitioned: year=YYYY/month=MM/
+RECORDS_DIR = PARQ_DIR / "records"  # partitioned: year=YYYY/month=MM/
 
 for _d in (RAW_DIR, PARQ_DIR, META_DIR, RECORDS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 # Fixed output paths for the non-partitioned tables
 ACTIVITIES_PATH = PARQ_DIR / "activities.parquet"
-SESSIONS_PATH   = PARQ_DIR / "sessions.parquet"
-LAPS_PATH       = PARQ_DIR / "laps.parquet"
-MANIFEST_PATH   = META_DIR / "run_manifest.json"
+SESSIONS_PATH = PARQ_DIR / "sessions.parquet"
+LAPS_PATH = PARQ_DIR / "laps.parquet"
+MANIFEST_PATH = META_DIR / "run_manifest.json"
 
 
 # ── FIT file discovery ─────────────────────────────────────────────────────────
+
 
 def iter_fit_files() -> list[Path]:
     """Return all *.fit files in the raw input directory, sorted by name."""
@@ -63,6 +64,7 @@ def fit_file_id(path: Path) -> str:
 
 
 # ── Records partition helpers ──────────────────────────────────────────────────
+
 
 def records_partition_path(year: int, month: int) -> Path:
     """

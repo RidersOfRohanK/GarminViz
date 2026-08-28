@@ -143,4 +143,5 @@ if __name__ == "__main__":
             print(f"  {v}")
         print("\nEntering interactive shell (Ctrl-D to exit)…")
         import subprocess
+
         subprocess.run(["duckdb", str(DB_PATH)])
