@@ -87,23 +87,22 @@ def _register_views(c: duckdb.DuckDBPyConnection) -> None:
                 total_elevation_gain                     AS elevation_gain_m,
                 ROUND(total_elevation_gain * 3.28084, 1) AS elevation_gain_ft,
 
-                -- heart rate / power
+                -- heart rate / cadence / power
                 average_heartrate,
                 max_heartrate,
+                average_cadence,
                 average_watts,
                 weighted_average_watts,
                 kilojoules,
 
                 -- flags
-                trainer, commute, manual, private,
-                gear_id,
+                trainer, manual, private,
 
                 -- location
                 start_lat, start_lng,
-                location_city, location_state, location_country,
 
-                -- social
-                kudos_count, pr_count, achievement_count
+                -- segment achievements
+                pr_count, achievement_count
             FROM activities
         """)
 
