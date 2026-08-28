@@ -12,7 +12,20 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+
+# ── Console encoding ───────────────────────────────────────────
+# Windows consoles default to cp1252, which cannot encode the box-drawing and
+# status characters (─ ✓ ⚠) these scripts print — every entry point would die
+# with UnicodeEncodeError on its first print(), before doing any work.
+# Every entry point in this package imports this module, so fixing it here
+# covers all of them. errors="replace" so an exotic console degrades instead
+# of crashing.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 
 # ── Directory tree ─────────────────────────────────────────────────────────────
 # File-relative so scripts work regardless of the current working directory.
