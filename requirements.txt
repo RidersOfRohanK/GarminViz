@@ -1,0 +1,14 @@
+# Runtime dependencies. Direct imports only — transitive deps (numpy, pytz,
+# urllib3, ...) are resolved by pip and pinned in the venv.
+#
+#   python -m venv venv
+#   venv/Scripts/pip install -r requirements.txt        # Windows
+#   venv/bin/pip install -r requirements.txt            # POSIX
+#
+# Tested against Python 3.10.
+
+duckdb==1.5.3            # query engine over the Parquet lanes
+pyarrow==24.0.0          # Parquet read/write + the schemas/ table definitions
+pandas==2.3.3            # DataFrame interchange for transforms and analytics
+requests==2.34.2         # Strava API v3 client
+garmin-fit-sdk==21.205.0 # FIT file decoding

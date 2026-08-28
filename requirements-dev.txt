@@ -1,0 +1,12 @@
+# Development tooling. Install on top of requirements.txt:
+#
+#   venv/Scripts/pip install -r requirements-dev.txt
+#   venv/Scripts/pre-commit install
+#
+# ruff~=0.15.15 allows patch releases (0.15.x) without edits here.
+# .pre-commit-config.yaml pins the same 0.15.x line via `rev:` -- bump both together for a minor/major move.
+
+-r requirements.txt
+
+ruff~=0.15.15
+pre-commit==4.6.0
