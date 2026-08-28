@@ -5,6 +5,10 @@ tokens.json
 # data lanes (raw archives, parquet, duckdb all live under data/)
 /data/
 
+# CSV exports for Claude -- personal fitness data, never push to GitHub.
+# Written by strava/main.py; regenerate any time with `python main.py`.
+claude_export/
+
 # databases (in case one ends up outside data/)
 *.duckdb
 
