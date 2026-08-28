@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 import time
 import traceback
 import uuid
@@ -29,9 +30,15 @@ from validate import validate
 def ingest_fit_files(
     paths: list[Path],
     fail_fast: bool = False,
-) -> tuple[list[DecodedFit], list[dict]]:
+) -> tuple[list[DecodedFit], list[dict], Counter]:
     """
-    Decode every FIT file in *paths*.
+    Decode every FIT file in *paths*, keeping only activity files.
+
+    A Garmin bulk export is overwhelmingly *not* activities — roughly 86% are
+    monitoring_b (daily steps/HR), plus sleep, HRV and two unidentified numeric
+    types. None carry session/lap/record data, so they are counted and dropped
+    here rather than flowing into validation, which would otherwise emit a
+    spurious "no records" warning for every one of them.
 
     Parameters
     ----------
@@ -40,20 +47,20 @@ def ingest_fit_files(
 
     Returns
     -------
-    (decoded_fits, error_log) where error_log holds info about corrupt files.
+    (activity_fits, error_log, type_counts) — type_counts covers every decoded
+    file, including the non-activity ones that were skipped.
     """
     fits: list[DecodedFit] = []
     error_log: list[dict] = []
+    type_counts: Counter = Counter()
 
+    total = len(paths)
     for i, path in enumerate(paths, 1):
-        print(f"  [{i:>4}/{len(paths)}]  {path.name}", end="", flush=True)
         try:
             fit = decode_fit(path)
 
             if fit.errors:
                 # SDK surfaced non-fatal errors — log and continue
-                for e in fit.errors:
-                    print(f"\n    ⚠  SDK warning: {e}", end="")
                 error_log.append(
                     {
                         "file": str(path),
@@ -63,13 +70,15 @@ def ingest_fit_files(
                     }
                 )
 
-            fits.append(fit)
-            print(
-                f"  ✓  (sessions={len(fit.sessions)}, laps={len(fit.laps)}, records={len(fit.records)})"
-            )
+            type_counts[fit.file_type or "unknown"] += 1
+
+            # Only activity files carry session/lap/record data; everything
+            # else (monitoring, sleep, HRV, ...) is counted and dropped.
+            if fit.file_type == "activity":
+                fits.append(fit)
 
         except Exception as exc:
-            print(f"  ✗  {exc}")
+            print(f"  ✗  {path.name}: {exc}")
             error_log.append(
                 {
                     "file": str(path),
@@ -82,7 +91,13 @@ def ingest_fit_files(
             if fail_fast:
                 raise
 
-    return fits, error_log
+        # One line per file is unusable across a 17k-file export, so report
+        # progress periodically. Printed last so the running activity count
+        # includes the file just processed.
+        if i % 500 == 0 or i == total:
+            print(f"    …{i:>6,}/{total:,}  ({len(fits):,} activities)", flush=True)
+
+    return fits, error_log, type_counts
 
 
 # ── Manifest writer ────────────────────────────────────────────────────────────
@@ -95,12 +110,16 @@ def _write_manifest(
     error_log: list[dict],
     validation_summary: dict,
     elapsed_sec: float,
-    pipeline_version: str = "1.0.0",
+    type_counts: dict | None = None,
+    pipeline_version: str = "1.1.0",
 ) -> None:
     manifest = {
         "run_id": run_id,
         "timestamp": int(time.time()),
         "input_file_count": input_count,
+        # Every file seen, keyed by FIT file_id.type. Only 'activity' files
+        # produce output rows; the rest are counted here and skipped.
+        "input_file_types": dict(sorted((type_counts or {}).items())),
         "output_row_counts": row_counts,
         "validation": validation_summary,
         "decode_errors": error_log,
@@ -132,7 +151,7 @@ def run(
 
     # ── Stage 1-2: Decode ─────────────────────────────────────
     print("Decoding FIT files…")
-    fits, error_log = ingest_fit_files(paths)
+    fits, error_log, type_counts = ingest_fit_files(paths)
 
     fatal_count = sum(1 for e in error_log if e["fatal"])
     if fatal_count:
@@ -140,7 +159,13 @@ def run(
             f"\n  ⚠  {fatal_count} file(s) failed to decode (see manifest for details)"
         )
 
-    print(f"\n  Decoded: {len(fits)} / {len(paths)} files successfully")
+    decoded = sum(type_counts.values())
+    print(f"\n  Decoded: {decoded:,} / {len(paths):,} files successfully")
+    print(f"  Activity files: {len(fits):,}")
+    skipped = {k: v for k, v in sorted(type_counts.items()) if k != "activity"}
+    if skipped:
+        detail = ", ".join(f"{k}={v:,}" for k, v in skipped.items())
+        print(f"  Skipped, no session/lap/record data: {detail}")
 
     # ── Stage 3: Validate ──────────────────────────────────────
     validation_summary: dict = {}
@@ -155,7 +180,9 @@ def run(
     if dry_run:
         print("\n[dry-run] Skipping Parquet writes.")
         elapsed = time.perf_counter() - t0
-        _write_manifest(run_id, len(paths), {}, error_log, validation_summary, elapsed)
+        _write_manifest(
+            run_id, len(paths), {}, error_log, validation_summary, elapsed, type_counts
+        )
         return
 
     # ── Stages 4-5: Build tables + write Parquet ──────────────
@@ -165,7 +192,13 @@ def run(
 
     # ── Stage 6: Manifest ──────────────────────────────────────
     _write_manifest(
-        run_id, len(paths), row_counts, error_log, validation_summary, elapsed
+        run_id,
+        len(paths),
+        row_counts,
+        error_log,
+        validation_summary,
+        elapsed,
+        type_counts,
     )
 
     # ── Summary ────────────────────────────────────────────────

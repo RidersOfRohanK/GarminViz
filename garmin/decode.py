@@ -106,6 +106,12 @@ class DecodedFit:
     # Garmin activity ID extracted from file_id or device_info messages
     garmin_activity_id: str = ""
 
+    # FIT file_id.type — 'activity' for real workouts. A Garmin bulk export is
+    # mostly *not* activities: monitoring_b (daily steps/HR), '49' (sleep),
+    # '68' (HRV), and a couple of unidentified numeric types. Only 'activity'
+    # files carry session/lap/record data; see CLAUDE.md for the full census.
+    file_type: str = ""
+
     # Any decode errors surfaced by the SDK
     errors: list[Exception] = field(default_factory=list)
 
@@ -253,9 +259,13 @@ def decode_fit(file_path: Path) -> DecodedFit:
 
     aid = _extract_garmin_id(messages, source_file_id)
 
+    file_id_mesgs = messages.get("file_id_mesgs") or [{}]
+    file_type = _safe_str(file_id_mesgs[0].get("type")) or ""
+
     return DecodedFit(
         source_file_id=source_file_id,
         garmin_activity_id=aid,
+        file_type=file_type,
         sessions=_extract_sessions(messages, aid, source_file_id),
         laps=_extract_laps(messages, aid, source_file_id),
         records=_extract_records(messages, aid, source_file_id),
