@@ -142,6 +142,24 @@ def _extract_garmin_id(messages: dict, file_stem: str) -> str:
     return file_stem
 
 
+def _coord(val) -> float | None:
+    """
+    FIT position fields are semicircles. The SDK sometimes applies the scale
+    itself, so treat anything implausibly large as raw semicircles.
+    """
+    if val is None:
+        return None
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(v) or math.isinf(v):
+        return None
+    if abs(v) > 180.0:
+        return _semicircles_to_degrees(v)
+    return v
+
+
 def _extract_sessions(messages: dict, aid: str, source_file_id: str) -> list[dict]:
     rows = []
     for mesg in messages.get("session_mesgs", []):
@@ -156,10 +174,46 @@ def _extract_sessions(messages: dict, aid: str, source_file_id: str) -> list[dic
                 "end_time": end,
                 "sport": _safe_str(mesg.get("sport")),
                 "sub_sport": _safe_str(mesg.get("sub_sport")),
+                "sport_profile_name": _safe_str(mesg.get("sport_profile_name")),
                 "trigger": _safe_str(mesg.get("trigger")),
                 "device_id": _safe_str(mesg.get("device_index")),
                 "total_elapsed_time": total_elapsed,
                 "total_timer_time": _safe_int(mesg.get("total_timer_time")),
+                "total_distance_m": _safe_float(mesg.get("total_distance")),
+                "total_calories": _safe_int(mesg.get("total_calories")),
+                "avg_heart_rate": _safe_float(mesg.get("avg_heart_rate")),
+                "max_heart_rate": _safe_float(mesg.get("max_heart_rate")),
+                "avg_cadence": _safe_float(mesg.get("avg_cadence")),
+                "max_cadence": _safe_float(mesg.get("max_cadence")),
+                "avg_running_cadence": _safe_float(mesg.get("avg_running_cadence")),
+                "avg_speed": _safe_float(mesg.get("enhanced_avg_speed"))
+                or _safe_float(mesg.get("avg_speed")),
+                "max_speed": _safe_float(mesg.get("max_speed")),
+                "enhanced_max_speed": _safe_float(mesg.get("enhanced_max_speed")),
+                "total_ascent": _safe_float(mesg.get("total_ascent")),
+                "total_descent": _safe_float(mesg.get("total_descent")),
+                "avg_power": _safe_float(mesg.get("avg_power")),
+                "max_power": _safe_float(mesg.get("max_power")),
+                "normalized_power": _safe_float(mesg.get("normalized_power")),
+                "total_training_effect": _safe_float(mesg.get("total_training_effect")),
+                "total_anaerobic_training_effect": _safe_float(
+                    mesg.get("total_anaerobic_training_effect")
+                ),
+                "start_lat": _coord(mesg.get("start_position_lat")),
+                "start_lon": _coord(mesg.get("start_position_long")),
+                "end_lat": _coord(mesg.get("end_position_lat")),
+                "end_lon": _coord(mesg.get("end_position_long")),
+                "avg_vertical_oscillation": _safe_float(
+                    mesg.get("avg_vertical_oscillation")
+                ),
+                "avg_stance_time": _safe_float(mesg.get("avg_stance_time")),
+                "avg_vertical_ratio": _safe_float(mesg.get("avg_vertical_ratio")),
+                "avg_step_length": _safe_float(mesg.get("avg_step_length")),
+                "total_strides": _safe_int(mesg.get("total_strides")),
+                "nec_lat": _coord(mesg.get("nec_lat")),
+                "nec_lon": _coord(mesg.get("nec_long")),
+                "swc_lat": _coord(mesg.get("swc_lat")),
+                "swc_lon": _coord(mesg.get("swc_long")),
                 "source_file_id": source_file_id,
             }
         )

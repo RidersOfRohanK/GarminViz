@@ -12,6 +12,13 @@ activities = pa.schema(
         pa.field("description", pa.string()),
         pa.field("sport_type", pa.string()),
         pa.field("type", pa.string()),
+        # Provenance classifier. Separates Garmin / Hevy / phone uploads with
+        # zero disagreement against external_id (639 vs 639), and covers the
+        # null-external_id rows better (116 of 122 still report 'Hevy'). Also
+        # splits the FR235 and FR255 eras — only the FR255 produces running
+        # power, running dynamics and anaerobic training effect. The phase 1
+        # link assertions key off this.
+        pa.field("device_name", pa.string()),
         # time
         pa.field("start_date", pa.timestamp("us", tz="UTC")),
         pa.field("start_date_local", pa.timestamp("us", tz=None)),

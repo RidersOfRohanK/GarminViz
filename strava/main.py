@@ -23,24 +23,74 @@ DEFAULT_EXPORT_PATH = str(PROJECT_ROOT / "claude_export" / "activities.csv")
 DEFAULT_STREAMS_EXPORT_PATH = str(PROJECT_ROOT / "claude_export" / "streams.csv")
 
 
+def _unified_conn():
+    """
+    Connection to the unified layer, or None if it is unavailable.
+
+    The unified views live in their own database (data/unified/unified.duckdb)
+    and read both lanes' Parquet directly, so they need the Garmin lane to have
+    been run at least once. Returning None lets the export fall back to the
+    Strava-only view rather than failing.
+    """
+    import sys
+
+    try:
+        sys.path.insert(0, str(PROJECT_ROOT))
+        from unified.db import conn as uconn
+
+        return uconn
+    except Exception as e:
+        # Reported, never swallowed: a silent None here once hid a module-name
+        # collision and quietly downgraded the export to Strava-only.
+        print(f"  (unified layer unavailable: {type(e).__name__}: {e})")
+        return None
+
+
 def export_for_claude(path: str = DEFAULT_EXPORT_PATH) -> None:
     """Write a flat CSV of all activities to disk.
 
     CSV is plain text, so it survives upload/chat-attach intact — unlike the
     .duckdb file, which is binary and gets mangled if anything along the way
-    treats it as text. Pulls from activities_clean, which already has
-    distance/pace/HR/elevation in convenient units (mi, km, min/km, ft),
-    so no further transformation is needed on the receiving end.
+    treats it as text. Both source views already carry distance/pace/HR/
+    elevation in convenient units (mi, km, min/km, ft), so no further
+    transformation is needed on the receiving end.
+
+    Pulls from `activities_unified_clean` — every activity from both lanes,
+    including the ~58 runs from 2019-20 that exist only on the watch and are
+    invisible to the Strava lane. Falls back to the Strava-only
+    `activities_clean` when the Garmin lane has not been built.
+
+    Two things to know about the unified columns:
+      • `sport_canonical` uses Garmin's vocabulary, so it is `running`, not
+        `Run`.
+      • Lifting rows carry `dedupe_pending = true`. Garmin and Strava both
+        record the same sessions over an hour apart on the clock, so they are
+        kept separately rather than guessed at. Filter them out for any volume
+        or load question.
     """
     out_dir = os.path.dirname(path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
+
+    uconn = _unified_conn()
+    if uconn is not None:
+        try:
+            uconn.sql(
+                "COPY (SELECT * FROM activities_unified_clean ORDER BY start_utc) "
+                f"TO '{path}' (HEADER, DELIMITER ',')"
+            )
+            n = uconn.sql("SELECT COUNT(*) FROM activities_unified_clean").fetchone()[0]
+            print(f"  Exported {n:,} unified activities for Claude -> {path}")
+            return
+        except Exception as e:
+            print(f"  (unified export failed, falling back to Strava-only: {e})")
+
     try:
         conn.sql(
             "COPY (SELECT * FROM activities_clean ORDER BY start_date_local) "
             f"TO '{path}' (HEADER, DELIMITER ',')"
         )
-        print(f"  Exported activities for Claude -> {path}")
+        print(f"  Exported activities (Strava only) for Claude -> {path}")
     except Exception as e:
         print(f"  (could not export activities for Claude: {e})")
 
