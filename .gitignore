@@ -27,3 +27,6 @@ ideas.txt
 
 # Claude Code agent worktrees (tooling state, not project config)
 .claude/worktrees/
+
+# Generated dashboard — carries personal training data, like claude_export/
+viz/*.html
