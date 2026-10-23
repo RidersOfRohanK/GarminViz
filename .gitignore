@@ -20,3 +20,7 @@ __pycache__/
 # IDE cruft
 *.iml
 .idea/
+
+# Project notes kept local, not version-controlled
+CLAUDE.md
+ideas.txt
