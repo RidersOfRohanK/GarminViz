@@ -17,6 +17,12 @@ activities = pa.schema(
         pa.field("end_time", pa.int64()),
         pa.field("duration_sec", pa.int32()),
         pa.field("moving_time_sec", pa.int32()),  # device: total_timer_time
+        # Local wall-clock start, from the FIT activity message's
+        # `local_timestamp - timestamp` offset. The only local-time source for
+        # Garmin-only activities, and required for correct day-bucketing:
+        # bucketing by UTC date misplaces a US evening run onto the next day.
+        pa.field("start_local_epoch", pa.int64()),  # nullable
+        pa.field("utc_offset_sec", pa.int32()),  # nullable; varies with travel
         pa.field("sport", pa.string()),
         pa.field("sub_sport", pa.string()),
         pa.field("total_distance_m", pa.float64()),

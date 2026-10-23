@@ -12,7 +12,9 @@
 # and reads consistently alongside `sub_sport`.
 #
 #   Consequence: filters that used Strava's values need the Garmin spelling.
-#   `analytics.py --sport Run` becomes `--sport running`.
+#   The old `strava/analytics.py --sport Run` is now
+#   `unified/analytics.py --sport running`, and the Strava-only numbers are
+#   reachable as `--scope strava` rather than a separate module.
 #
 # Canonical is deliberately coarse. Finer detail is not lost — it stays in
 # `garmin_sub_sport` (treadmill, strength_training, indoor_rowing, open_water)

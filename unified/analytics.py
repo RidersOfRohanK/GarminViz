@@ -1,0 +1,541 @@
+"""
+Rolling training-load analytics.
+
+This replaces `strava/analytics.py`. That module read the Strava lane alone and
+took Strava's sport vocabulary; this one reads the unified store by default,
+takes one canonical vocabulary, and keeps the Strava-only numbers reachable as
+an explicit *scope* rather than a parallel module with its own CLI.
+
+Three things changed in the move, and they are the whole point of it.
+
+**Coverage.** Strava cannot see the 199 Garmin-only activities — 71 of them
+runs, concentrated in 2019 (13) and 2020 (45). Load computed from Strava alone
+silently understates those two years. `--scope strava` reproduces the old
+numbers when that is genuinely the question.
+
+**Day bucketing.** Windows are built on the **local** calendar day. 28% of
+activities fall on a different day in UTC than locally, so UTC bucketing
+misplaces every evening session onto the next day. This is why the FIT
+`activity.local_timestamp` offset had to be extracted first — before that, the
+199 Garmin-only activities had no local time at all and 22 of them bucketed to
+the wrong day.
+
+**One sport vocabulary.** Canonical names are Garmin's snake_case, so
+`--sport running`, never `--sport Run`. The Strava scope maps its own
+`sport_type` through `sport_map` on the way in, so the same argument works
+against both scopes.
+
+Lifting is excluded by default and the exclusion is **printed**, never silent:
+Garmin and Strava both record the same sessions more than an hour apart, so the
+unified view keeps both rows flagged `dedupe_pending`.
+
+All queries are DuckDB window functions — no new packages.
+
+Public API
+----------
+rolling_load(sports, unit, scope, ...)       daily + 7/28/90-day rolling distance
+rolling_load_by_sport(unit, scope, ...)      the same, per canonical sport
+training_load_summary(...)                   per-year view of what Garmin adds
+compare_scopes(unit, tolerance)              unified vs Strava-only regression
+
+CLI
+---
+    python unified/analytics.py
+    python unified/analytics.py --sport running
+    python unified/analytics.py --unit km --tail 60
+    python unified/analytics.py --by-sport
+    python unified/analytics.py --summary
+    python unified/analytics.py --scope strava         # the old Strava-only view
+    python unified/analytics.py --include-lifting
+    python unified/analytics.py --compare              # regression check
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import sport_map  # noqa: E402
+from db import conn  # noqa: E402
+
+# ── Constants ──────────────────────────────────────────────────────────────────
+
+_UNITS = {"mi": 1609.344, "km": 1000.0}
+
+# RANGE bounds include the current row, so an N-day window looks back N-1 days:
+# a 7-day window is today plus the 6 before it.
+_WINDOWS = {
+    "rolling_7d": "INTERVAL '6'  DAY",
+    "rolling_28d": "INTERVAL '27' DAY",
+    "rolling_90d": "INTERVAL '89' DAY",
+}
+
+SCOPES = ("unified", "strava")
+
+
+class UnknownSportError(ValueError):
+    """A requested sport is not in the canonical vocabulary."""
+
+
+class UnknownScopeError(ValueError):
+    """A requested scope is not recognised."""
+
+
+# ── Scope normalisation ────────────────────────────────────────────────────────
+#
+# Each scope is reduced to the same four columns — date, sport_canonical,
+# distance_m, source — so every query below is written once and works against
+# either. This is what lets the Strava-only baseline live here instead of in a
+# separate module that drifts.
+
+
+def _base_sql(scope: str, exclude_lifting: bool) -> str:
+    if scope == "unified":
+        lifting_clause = "AND NOT dedupe_pending" if exclude_lifting else ""
+        return f"""
+            SELECT activity_date AS date,
+                   sport_canonical,
+                   distance_m,
+                   source
+            FROM   activities_unified_clean
+            WHERE  distance_m > 0
+              {lifting_clause}
+        """
+
+    if scope == "strava":
+        # The old strava/analytics.py behaviour: Strava rows only, bucketed by
+        # start_date_local. Its sport_type is mapped to canonical on the way in
+        # so callers use one vocabulary regardless of scope.
+        #
+        # There is no dedupe_pending here, so lifting is excluded by canonical
+        # sport instead. Not identical to the unified exclusion — it also drops
+        # the 4 lifting activities that linked cleanly — but harmless for
+        # distance work, since lifting carries no distance and both sides
+        # filter distance > 0.
+        lifting = ", ".join(f"'{s}'" for s in sorted(sport_map.LIFTING_CANONICAL))
+        lifting_clause = (
+            f"WHERE sport_canonical NOT IN ({lifting})" if exclude_lifting else ""
+        )
+        return f"""
+            SELECT * FROM (
+                SELECT start_date_local::DATE AS date,
+                       {sport_map.strava_case("sport_type")} AS sport_canonical,
+                       distance AS distance_m,
+                       'strava' AS source
+                FROM   strava_activities
+                WHERE  distance > 0
+            )
+            {lifting_clause}
+        """
+
+    raise UnknownScopeError(f"scope must be one of {SCOPES}, got {scope!r}")
+
+
+# ── Core queries ───────────────────────────────────────────────────────────────
+
+
+def rolling_load(
+    sports: list[str] | None = None,
+    unit: str = "mi",
+    scope: str = "unified",
+    exclude_lifting: bool = True,
+) -> pd.DataFrame:
+    """
+    Daily and rolling (7 / 28 / 90 day) distance across the selected sports.
+
+    Parameters
+    ----------
+    sports
+        Canonical sport names — Garmin's vocabulary, so ``["running"]`` not
+        ``["Run"]``. None means every sport with distance > 0.
+    unit
+        ``"mi"`` (default) or ``"km"``.
+    scope
+        ``"unified"`` (default) reads both lanes; ``"strava"`` reproduces the
+        Strava-only numbers.
+    exclude_lifting
+        Drop lifting, which both sources record separately. Leave True for any
+        load question.
+
+    Returns
+    -------
+    pd.DataFrame
+        date, daily, rolling_7d, rolling_28d, rolling_90d — one row per day
+        with at least one qualifying activity.
+    """
+    _validate(unit, sports, scope)
+
+    sql = f"""
+        WITH base AS ({_base_sql(scope, exclude_lifting)}),
+        daily AS (
+            SELECT date, SUM(distance_m / {_UNITS[unit]}) AS daily
+            FROM   base
+            WHERE  TRUE {_sport_filter(sports)}
+            GROUP BY date
+        )
+        SELECT date, ROUND(daily, 2) AS daily, {_window_cols()}
+        FROM daily
+        ORDER BY date
+    """
+    return conn.execute(sql).df()
+
+
+def rolling_load_by_sport(
+    unit: str = "mi",
+    scope: str = "unified",
+    exclude_lifting: bool = True,
+) -> pd.DataFrame:
+    """Same windows as :func:`rolling_load`, partitioned by canonical sport."""
+    _validate(unit, None, scope)
+
+    sql = f"""
+        WITH base AS ({_base_sql(scope, exclude_lifting)}),
+        daily AS (
+            SELECT date, sport_canonical, SUM(distance_m / {_UNITS[unit]}) AS daily
+            FROM   base
+            GROUP BY date, sport_canonical
+        )
+        SELECT date, sport_canonical, ROUND(daily, 2) AS daily,
+               {_window_cols(partition="PARTITION BY sport_canonical")}
+        FROM daily
+        ORDER BY date, sport_canonical
+    """
+    return conn.execute(sql).df()
+
+
+def training_load_summary(
+    sports: list[str] | None = None,
+    unit: str = "mi",
+    exclude_lifting: bool = True,
+) -> pd.DataFrame:
+    """
+    Per-year coverage: how much distance only Garmin can account for.
+
+    The table that shows what the move to the unified store bought. The
+    ``garmin_only_*`` columns are distance no Strava-based analysis can see.
+    """
+    _validate(unit, sports, "unified")
+    d = f"distance_m / {_UNITS[unit]}"
+
+    sql = f"""
+        WITH base AS ({_base_sql("unified", exclude_lifting)})
+        SELECT YEAR(date)                                       AS year,
+               COUNT(*)                                         AS activities,
+               SUM(CASE WHEN source = 'garmin_only' THEN 1 ELSE 0 END)
+                                                                AS garmin_only_activities,
+               ROUND(SUM({d}), 1)                               AS total_distance,
+               ROUND(SUM(CASE WHEN source = 'garmin_only' THEN {d} ELSE 0 END), 1)
+                                                                AS garmin_only_distance,
+               ROUND(100.0 * SUM(CASE WHEN source = 'garmin_only' THEN {d} ELSE 0 END)
+                     / NULLIF(SUM({d}), 0), 1)                  AS pct_unseen_by_strava
+        FROM base
+        WHERE TRUE {_sport_filter(sports)}
+        GROUP BY year
+        ORDER BY year
+    """
+    return conn.execute(sql).df()
+
+
+def compare_scopes(unit: str = "mi", tolerance: float = 0.001) -> pd.DataFrame:
+    """
+    Unified vs Strava-only daily distance, per day.
+
+    The regression check behind this port. Where Garmin adds nothing the two
+    should agree; where it adds something the unified total should be higher by
+    precisely the Garmin-only distance and nothing else should move.
+
+    Returns one row per day whose difference is *not* accounted for, so an
+    empty frame is the pass condition.
+
+    Every expected difference is subtracted rather than tolerated
+    ----------------------------------------------------------------
+    Two things make the scopes disagree legitimately, and both are modelled
+    explicitly so the tolerance does not have to absorb them:
+
+    * **Coverage** — ``garmin_only_daily``, distance Strava cannot see.
+    * **Distance precedence** — ``precedence_delta``, the per-day sum of
+      ``garmin.total_distance_m - strava.distance`` over *linked* activities.
+      The unified view prefers Garmin's figure while the Strava scope uses
+      Strava's; they agree to a median 0.03 m but diverge up to 148 m on two
+      outliers, which is precedence working as intended.
+
+    With both subtracted the residual is zero to floating-point precision, so
+    the default tolerance is 0.001 rather than a number large enough to hide a
+    148 m difference. A non-empty result means something is actually wrong.
+    """
+    _validate(unit, None, "unified")
+    d = f"distance_m / {_UNITS[unit]}"
+
+    sql = f"""
+        WITH u AS (
+            SELECT date,
+                   SUM({d}) AS unified_daily,
+                   SUM(CASE WHEN source = 'garmin_only' THEN {d} ELSE 0 END)
+                       AS garmin_only_daily
+            FROM ({_base_sql("unified", True)}) GROUP BY date
+        ),
+        s AS (
+            SELECT date, SUM({d}) AS strava_daily
+            FROM ({_base_sql("strava", True)}) GROUP BY date
+        ),
+        -- The distance the unified view gains or loses purely by preferring
+        -- Garmin's total_distance_m over Strava's distance on linked pairs.
+        p AS (
+            SELECT au.activity_date AS date,
+                   SUM((g.total_distance_m - sa.distance) / {_UNITS[unit]})
+                       AS precedence_delta
+            FROM   activities_unified_clean au
+            JOIN   garmin_activities g
+                     ON g.garmin_activity_id = au.garmin_activity_id
+            JOIN   strava_activities sa ON sa.id = au.strava_id
+            WHERE  au.source = 'both'
+              AND  au.distance_m > 0
+              AND  NOT au.dedupe_pending
+            GROUP BY au.activity_date
+        ),
+        j AS (
+            SELECT COALESCE(u.date, s.date)         AS date,
+                   COALESCE(u.unified_daily, 0)     AS unified_daily,
+                   COALESCE(s.strava_daily, 0)      AS strava_daily,
+                   COALESCE(u.garmin_only_daily, 0) AS garmin_only_daily,
+                   COALESCE(p.precedence_delta, 0)  AS precedence_delta
+            FROM u
+            FULL OUTER JOIN s ON s.date = u.date
+            LEFT JOIN p ON p.date = COALESCE(u.date, s.date)
+        )
+        SELECT date,
+               ROUND(unified_daily, 3)     AS unified_daily,
+               ROUND(strava_daily, 3)      AS strava_daily,
+               ROUND(garmin_only_daily, 3) AS garmin_only_daily,
+               ROUND(precedence_delta, 3)  AS precedence_delta,
+               ROUND(unified_daily - strava_daily
+                     - garmin_only_daily - precedence_delta, 4) AS unexplained
+        FROM j
+        WHERE ABS(unified_daily - strava_daily
+                  - garmin_only_daily - precedence_delta) > {tolerance}
+        ORDER BY ABS(unified_daily - strava_daily
+                     - garmin_only_daily - precedence_delta) DESC
+    """
+    return conn.execute(sql).df()
+
+
+# ── Pretty printers ────────────────────────────────────────────────────────────
+
+_HEAD = f"  {'Date':<12} {'Daily':>9} {'7 day':>9} {'28 day':>9} {'90 day':>9}"
+
+
+def _rows(df: pd.DataFrame, tail: int) -> None:
+    for _, r in df.tail(tail).iterrows():
+        print(
+            f"  {str(r['date']):<12}"
+            f"  {r['daily']:>8.2f}"
+            f"  {r['rolling_7d']:>8.2f}"
+            f"  {r['rolling_28d']:>8.2f}"
+            f"  {r['rolling_90d']:>8.2f}"
+        )
+
+
+def print_rolling_load(
+    sports: list[str] | None = None,
+    unit: str = "mi",
+    tail: int = 30,
+    scope: str = "unified",
+    exclude_lifting: bool = True,
+) -> None:
+    """Print the last *tail* days of rolling load."""
+    df = rolling_load(sports, unit, scope, exclude_lifting)
+    label = ", ".join(sports) if sports else "all sports"
+
+    print(f"\n── Rolling load  ({label} · {unit} · {scope}) ──────────────")
+    _report_scope(scope)
+    _report_exclusions(scope, exclude_lifting)
+    print(_HEAD)
+    print("  " + "─" * 52)
+    _rows(df, tail)
+
+    span = f"{df['date'].min()} → {df['date'].max()}" if not df.empty else "no data"
+    print(f"\n  Showing last {min(tail, len(df))} of {len(df):,} days  ({span})")
+    print(f"  Distances in {unit}, bucketed by local calendar day.\n")
+
+
+def print_rolling_load_by_sport(
+    unit: str = "mi",
+    tail: int = 30,
+    scope: str = "unified",
+    exclude_lifting: bool = True,
+) -> None:
+    """Print per-sport rolling load (last *tail* days per sport)."""
+    df = rolling_load_by_sport(unit, scope, exclude_lifting)
+    if df.empty:
+        print("No data found.")
+        return
+
+    _report_scope(scope)
+    _report_exclusions(scope, exclude_lifting)
+    for sport, group in df.groupby("sport_canonical"):
+        print(f"\n── {sport} ({unit}) ──────────────────────────────────")
+        print(_HEAD)
+        print("  " + "─" * 52)
+        _rows(group, tail)
+        print(f"  ({len(group):,} days)")
+    print()
+
+
+def print_training_load_summary(
+    sports: list[str] | None = None,
+    unit: str = "mi",
+    exclude_lifting: bool = True,
+) -> None:
+    """Print the per-year coverage table."""
+    df = training_load_summary(sports, unit, exclude_lifting)
+    label = ", ".join(sports) if sports else "all sports"
+
+    print(f"\n── Coverage by year  ({label} · {unit}) ───────────────────")
+    _report_exclusions("unified", exclude_lifting)
+    print(
+        f"  {'Year':<6} {'Acts':>6} {'G-only':>8} "
+        f"{'Total':>10} {'G-only':>10} {'% unseen':>9}"
+    )
+    print("  " + "─" * 54)
+    for _, r in df.iterrows():
+        print(
+            f"  {int(r['year']):<6} {int(r['activities']):>6}"
+            f" {int(r['garmin_only_activities']):>8}"
+            f" {r['total_distance']:>10.1f} {r['garmin_only_distance']:>10.1f}"
+            f" {r['pct_unseen_by_strava']:>8.1f}%"
+        )
+    print(
+        f"\n  'G-only' is Garmin-only: distance no Strava analysis can see.\n"
+        f"  Distances in {unit}.\n"
+    )
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+
+
+def _window_cols(partition: str = "") -> str:
+    return ",\n               ".join(
+        f"ROUND(SUM(daily) OVER ({partition} ORDER BY date"
+        f" RANGE BETWEEN {interval} PRECEDING AND CURRENT ROW), 2) AS {name}"
+        for name, interval in _WINDOWS.items()
+    )
+
+
+def _validate(unit: str, sports: list[str] | None, scope: str) -> None:
+    if unit not in _UNITS:
+        raise ValueError(f"unit must be one of {tuple(_UNITS)}, got {unit!r}")
+    if scope not in SCOPES:
+        raise UnknownScopeError(f"scope must be one of {SCOPES}, got {scope!r}")
+    if sports is None:
+        return
+    if not isinstance(sports, list):
+        raise TypeError("sports must be a list of strings or None")
+    unknown = [s for s in sports if s not in sport_map.CANONICAL]
+    if unknown:
+        raise UnknownSportError(
+            f"unknown canonical sport(s): {unknown}. This takes Garmin's "
+            f"vocabulary — 'running', not 'Run'. "
+            f"Valid: {sorted(sport_map.CANONICAL)}"
+        )
+
+
+def _sport_filter(sports: list[str] | None) -> str:
+    if not sports:
+        return ""
+    quoted = ", ".join(f"'{s}'" for s in sports)
+    return f"AND sport_canonical IN ({quoted})"
+
+
+def _report_scope(scope: str) -> None:
+    if scope == "strava":
+        print(
+            "  ⚠ Strava-only scope: the 199 Garmin-only activities are not "
+            "counted (71 runs, mostly 2019-20)."
+        )
+
+
+def _report_exclusions(scope: str, exclude: bool) -> None:
+    """Say what was left out. An exclusion a reader cannot see is a bug."""
+    if not exclude:
+        print("  ⚠ Lifting included — double-counted where both sources have it.")
+        return
+    if scope == "unified":
+        n = conn.execute(
+            "SELECT COUNT(*) FROM activities_unified WHERE dedupe_pending"
+        ).fetchone()[0]
+        print(f"  Excluding {n} dedupe_pending lifting rows (see CLAUDE.md).")
+    else:
+        print("  Excluding lifting by canonical sport.")
+
+
+# ── CLI ────────────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Rolling training load over the unified activity store"
+    )
+    parser.add_argument(
+        "--sport",
+        nargs="*",
+        metavar="SPORT",
+        help="Canonical sports, e.g. --sport running cycling "
+        "(Garmin vocabulary: 'running', not 'Run')",
+    )
+    parser.add_argument("--unit", choices=list(_UNITS), default="mi")
+    parser.add_argument("--tail", type=int, default=30, metavar="N")
+    parser.add_argument(
+        "--scope",
+        choices=list(SCOPES),
+        default="unified",
+        help="'unified' (default) reads both lanes; 'strava' reproduces the "
+        "old Strava-only numbers",
+    )
+    parser.add_argument("--by-sport", action="store_true", help="Per canonical sport")
+    parser.add_argument("--summary", action="store_true", help="Per-year coverage")
+    parser.add_argument(
+        "--include-lifting",
+        action="store_true",
+        help="Keep lifting (double-counts it)",
+    )
+    parser.add_argument(
+        "--compare",
+        action="store_true",
+        help="Regression check: unified vs Strava-only, per day",
+    )
+    parser.add_argument(
+        "--tolerance",
+        type=float,
+        default=0.001,
+        metavar="D",
+        help="Residual treated as noise by --compare, after coverage and "
+        "distance precedence are subtracted. Default 0.001 (float noise).",
+    )
+    args = parser.parse_args()
+    exclude = not args.include_lifting
+
+    if args.compare:
+        df = compare_scopes(unit=args.unit, tolerance=args.tolerance)
+        print("\n── Unified vs Strava-only daily distance ──────────────────")
+        print(
+            f"  Residual after subtracting coverage (Garmin-only distance) and\n"
+            f"  distance precedence (Garmin vs Strava on linked pairs), beyond\n"
+            f"  {args.tolerance} {args.unit}. An empty table is a pass.\n"
+        )
+        if df.empty:
+            print("  ✓ No unexplained differences.\n")
+        else:
+            print(df.head(25).to_string(index=False))
+            print(f"\n  ✗ {len(df):,} day(s) unexplained.\n")
+        sys.exit(1 if not df.empty else 0)
+
+    if args.summary:
+        print_training_load_summary(args.sport, args.unit, exclude)
+    elif args.by_sport:
+        print_rolling_load_by_sport(args.unit, args.tail, args.scope, exclude)
+    else:
+        print_rolling_load(args.sport, args.unit, args.tail, args.scope, exclude)

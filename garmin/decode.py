@@ -106,6 +106,17 @@ class DecodedFit:
     # Garmin activity ID extracted from file_id or device_info messages
     garmin_activity_id: str = ""
 
+    # Seconds to add to a UTC timestamp to get the wall-clock time the athlete
+    # saw. Derived from the FIT `activity` message as
+    # `local_timestamp - timestamp`. It genuinely varies with travel (+3h, -5h
+    # and -7h all appear in this archive), so it cannot be assumed constant.
+    #
+    # This is the only local-time source for Garmin-only activities. Without it
+    # they can only be bucketed by UTC date, which is wrong for 22 of them (and
+    # for 28% of all activities that have both timestamps) because a US evening
+    # run falls on the next UTC day.
+    utc_offset_sec: int | None = None
+
     # FIT file_id.type — 'activity' for real workouts. A Garmin bulk export is
     # mostly *not* activities: monitoring_b (daily steps/HR), '49' (sleep),
     # '68' (HRV), and a couple of unidentified numeric types. Only 'activity'
@@ -158,6 +169,27 @@ def _coord(val) -> float | None:
     if abs(v) > 180.0:
         return _semicircles_to_degrees(v)
     return v
+
+
+def _extract_utc_offset(messages: dict) -> int | None:
+    """
+    Seconds between the activity's local wall clock and UTC.
+
+    The FIT `activity` message carries both `timestamp` (UTC) and
+    `local_timestamp` (the same instant as local wall-clock time), so their
+    difference is the offset in effect when the activity was recorded.
+    """
+    for mesg in messages.get("activity_mesgs", []):
+        local = _garmin_ts_to_epoch(mesg.get("local_timestamp"))
+        utc = _garmin_ts_to_epoch(mesg.get("timestamp"))
+        if local is None or utc is None:
+            continue
+        offset = local - utc
+        # Real offsets run -12h..+14h. Anything outside that is a decode
+        # artifact, not a timezone.
+        if -12 * 3600 <= offset <= 14 * 3600:
+            return int(offset)
+    return None
 
 
 def _extract_sessions(messages: dict, aid: str, source_file_id: str) -> list[dict]:
@@ -320,6 +352,7 @@ def decode_fit(file_path: Path) -> DecodedFit:
         source_file_id=source_file_id,
         garmin_activity_id=aid,
         file_type=file_type,
+        utc_offset_sec=_extract_utc_offset(messages),
         sessions=_extract_sessions(messages, aid, source_file_id),
         laps=_extract_laps(messages, aid, source_file_id),
         records=_extract_records(messages, aid, source_file_id),

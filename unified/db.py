@@ -180,12 +180,22 @@ def _register_activities(c: duckdb.DuckDBPyConnection) -> None:
             -- Garmin's int64 epoch becomes a real timestamp here and never
             -- leaks past this boundary.
             epoch_ms(l.activity_uid * 1000) AT TIME ZONE 'UTC' AS start_utc,
-            -- Local wall-clock time, Strava only. Garmin-only activities have
-            -- none until the FIT `activity.local_timestamp` is extracted
-            -- (open to-do in CLAUDE.md).
-            s.start_date_local                AS start_local,
+            -- Local wall-clock start. Strava's value first; for Garmin-only
+            -- activities, the FIT `activity.local_timestamp` offset applied to
+            -- the start.
+            --
+            -- This matters more than it looks. 28% of activities fall on a
+            -- different calendar day in UTC than locally, so bucketing rolling
+            -- load by UTC date misplaces every US evening session onto the next
+            -- day. Before the offset was extracted, 199 Garmin-only activities
+            -- had no local time at all and 22 of them bucketed to the wrong
+            -- day.
+            COALESCE(
+                s.start_date_local,
+                (epoch_ms(g.start_local_epoch * 1000) AT TIME ZONE 'UTC')::TIMESTAMP
+            ) AS start_local,
             s.timezone,
-            s.utc_offset,
+            COALESCE(s.utc_offset, g.utc_offset_sec) AS utc_offset,
             COALESCE(g.duration_sec,    s.elapsed_time) AS elapsed_sec,
             COALESCE(g.moving_time_sec, s.moving_time)  AS moving_sec,
 
@@ -322,6 +332,9 @@ def _register_activities(c: duckdb.DuckDBPyConnection) -> None:
             source,
             start_utc,
             start_local,
+            -- The day a session belongs to, for any daily or rolling metric.
+            -- Local where known, UTC as a last resort.
+            COALESCE(start_local, start_utc)::DATE AS activity_date,
             sport_canonical,
             garmin_sub_sport,
             name,

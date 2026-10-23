@@ -248,6 +248,10 @@ def _build_activity_row(fit: DecodedFit) -> dict | None:
         "end_time": end,
         "duration_sec": elapsed,
         "moving_time_sec": moving_time,
+        "start_local_epoch": (
+            start + fit.utc_offset_sec if fit.utc_offset_sec is not None else None
+        ),
+        "utc_offset_sec": fit.utc_offset_sec,
         "sport": _first("sport"),
         "sub_sport": _first("sub_sport"),
         "total_distance_m": total_distance,
