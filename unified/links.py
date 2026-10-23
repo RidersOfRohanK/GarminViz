@@ -179,12 +179,22 @@ def build_links(con) -> None:
             LEFT JOIN src_strava s ON s.id = f.strava_id
             LEFT JOIN src_garmin  g ON g.garmin_activity_id = f.garmin_activity_id
         ),
+        -- A `link` override naming a pair the timestamp join already matched
+        -- must be a no-op, not a duplicate row. Without the NOT EXISTS the
+        -- union emitted both and tripped four invariants at once, which is
+        -- loud but useless — the override is redundant, not wrong.
         matched AS (
             SELECT strava_id, garmin_activity_id, activity_uid, 'exact_time' AS link_method
             FROM auto
             UNION ALL
-            SELECT strava_id, garmin_activity_id, activity_uid, 'override' AS link_method
-            FROM manual
+            SELECT m.strava_id, m.garmin_activity_id, m.activity_uid,
+                   'override' AS link_method
+            FROM manual m
+            WHERE NOT EXISTS (
+                SELECT 1 FROM auto a
+                WHERE a.strava_id = m.strava_id
+                  AND a.garmin_activity_id = m.garmin_activity_id
+            )
         )
         SELECT activity_uid, strava_id, garmin_activity_id,
                'both' AS source, link_method

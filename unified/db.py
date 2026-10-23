@@ -163,6 +163,24 @@ def _register_activities(c: duckdb.DuckDBPyConnection) -> None:
 
     lifting = ", ".join(f"'{s}'" for s in sorted(sport_map.LIFTING_CANONICAL))
 
+    # Garmin is the authority on sport wherever its row exists.
+    #
+    # This is a CASE on the link column, deliberately, not a COALESCE over the
+    # two mappings. COALESCE cannot tell "there is no Garmin row" from "the
+    # Garmin sport is not in the map" — both are NULL — so an unmapped Garmin
+    # sport on a *linked* activity silently inherited Strava's mapping and the
+    # NULL-count assertion never fired. A new sport from a future device would
+    # have been mislabelled on every linked activity, then raised confusingly
+    # on the first Garmin-only one.
+    #
+    # Written once and reused, because the same expression also drives
+    # dedupe_pending and the two must never diverge.
+    sport_expr = f"""CASE
+                WHEN l.garmin_activity_id IS NOT NULL
+                    THEN {sport_map.garmin_case("g.sport")}
+                ELSE {sport_map.strava_case("s.sport_type")}
+            END"""
+
     c.execute(f"""
         CREATE OR REPLACE VIEW activities_unified AS
         SELECT
@@ -192,10 +210,7 @@ def _register_activities(c: duckdb.DuckDBPyConnection) -> None:
             -- ── sport ─────────────────────────────────────────────────────
             -- Canonical is Garmin's snake_case vocabulary. Finer detail stays
             -- in the two source columns beside it.
-            COALESCE(
-                {sport_map.garmin_case("g.sport")},
-                {sport_map.strava_case("s.sport_type")}
-            ) AS sport_canonical,
+            {sport_expr} AS sport_canonical,
             g.sport     AS garmin_sport,
             g.sub_sport AS garmin_sub_sport,
             s.sport_type AS strava_sport_type,
@@ -266,10 +281,7 @@ def _register_activities(c: duckdb.DuckDBPyConnection) -> None:
             -- and 100 are genuine singletons. Filter `WHERE NOT
             -- dedupe_pending` for any volume or load metric — correct there,
             -- but the wrong filter if you want lifting heart rate.
-            (l.source <> 'both' AND COALESCE(
-                 {sport_map.garmin_case("g.sport")},
-                 {sport_map.strava_case("s.sport_type")}
-             ) IN ({lifting})) AS dedupe_pending
+            (l.source <> 'both' AND {sport_expr} IN ({lifting})) AS dedupe_pending
 
         FROM activity_links l
         LEFT JOIN src_strava s ON s.id = l.strava_id
@@ -521,8 +533,13 @@ def register_all(c: duckdb.DuckDBPyConnection) -> None:
 
 def _assert_sports_mapped(c: duckdb.DuckDBPyConnection) -> None:
     """
-    An unmapped sport resolves to NULL in the CASE expressions, which would
-    silently drop rows out of any sport filter. Fail loudly instead.
+    An unmapped sport resolves to NULL, which would silently drop rows out of
+    every sport filter. Fail loudly instead.
+
+    This check is only sound because `sport_expr` picks its source by whether
+    the Garmin row exists rather than by COALESCE — see the comment there. With
+    a COALESCE an unmapped Garmin sport on a linked activity resolved to
+    Strava's mapping, so there was no NULL for this to count.
     """
     bad = c.execute("""
         SELECT COUNT(*) FROM activities_unified WHERE sport_canonical IS NULL
