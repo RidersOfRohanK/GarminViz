@@ -24,3 +24,6 @@ __pycache__/
 # Project notes kept local, not version-controlled
 CLAUDE.md
 ideas.txt
+
+# Claude Code agent worktrees (tooling state, not project config)
+.claude/worktrees/
