@@ -43,7 +43,11 @@ OUT_PATH = VIZ_DIR / "training_load.html"
 # ── Data ───────────────────────────────────────────────────────────────────────
 
 
-def collect(unit: str = "mi", sports: list[str] | None = None) -> dict:
+def collect(
+    unit: str = "mi",
+    sports: list[str] | None = None,
+    hr_rest: float = analytics.DEFAULT_HR_REST,
+) -> dict:
     """Everything the page needs, in one JSON-serialisable dict."""
     roll = analytics.rolling_load(sports=sports, unit=unit)
     rolling = [
@@ -109,12 +113,31 @@ def collect(unit: str = "mi", sports: list[str] | None = None) -> dict:
     garmin_only_dist = sum(c["garmin_only"] for c in coverage)
     garmin_only_acts = sum(c["garmin_only_activities"] for c in coverage)
 
+    hr_max = analytics.observed_hr_max()
+    ff = analytics.fitness_fatigue(hr_rest, hr_max)
+    fitness = [
+        {
+            "date": str(r["date"])[:10],
+            "load": _num(r["load"]),
+            "ctl": _num(r["ctl"]),
+            "atl": _num(r["atl"]),
+            "tsb": _num(r["tsb"]),
+        }
+        for _, r in ff.iterrows()
+    ]
+
     return {
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "unit": unit,
         "rolling": rolling,
         "coverage": coverage,
         "sports": sports_out,
+        "fitness": fitness,
+        "load_model": {
+            "hr_rest": hr_rest,
+            "hr_max": _num(hr_max),
+            "no_hr": analytics.stress_coverage(),
+        },
         "meta": {
             "activities": int(meta_row[0]),
             "first": str(meta_row[1]),
@@ -309,11 +332,18 @@ def main() -> None:
         metavar="SPORT",
         help="Canonical sports, e.g. --sport running (Garmin vocabulary)",
     )
+    ap.add_argument(
+        "--hr-rest",
+        type=float,
+        default=analytics.DEFAULT_HR_REST,
+        metavar="BPM",
+        help="Resting HR for the fitness/fatigue model (not in the data)",
+    )
     ap.add_argument("--out", type=Path, default=OUT_PATH)
     ap.add_argument("--open", action="store_true", help="Open in the browser")
     args = ap.parse_args()
 
-    data = collect(unit=args.unit, sports=args.sport)
+    data = collect(unit=args.unit, sports=args.sport, hr_rest=args.hr_rest)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(render(data), encoding="utf-8")
 

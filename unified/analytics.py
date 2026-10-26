@@ -31,12 +31,25 @@ unified view keeps both rows flagged `dedupe_pending`.
 
 All queries are DuckDB window functions — no new packages.
 
+Beyond distance, a physiological model (added 2026-10-25, from ideas.txt):
+
+**Fitness / fatigue / form** (CTL / ATL / TSB). Each activity's stress is
+Banister TRIMP from duration and average heart rate, so it works on every sport
+with HR, not just running. CTL is a 42-day and ATL a 7-day exponentially
+weighted mean of daily stress over a *continuous* calendar — rest days count as
+zero, which is the whole difference from the rolling distance windows above.
+Lifting is included here, deduplicated by ``session_group`` (one row per
+probable session, the highest TRIMP wins), because lifting is real fatigue even
+though it carries no distance.
+
 Public API
 ----------
 rolling_load(sports, unit, scope, ...)       daily + 7/28/90-day rolling distance
 rolling_load_by_sport(unit, scope, ...)      the same, per canonical sport
 training_load_summary(...)                   per-year view of what Garmin adds
 compare_scopes(unit, tolerance)              unified vs Strava-only regression
+activity_stress(hr_rest, hr_max)             per-activity TRIMP
+fitness_fatigue(hr_rest, hr_max, through)    daily CTL / ATL / TSB
 
 CLI
 ---
@@ -48,6 +61,8 @@ CLI
     python unified/analytics.py --scope strava         # the old Strava-only view
     python unified/analytics.py --include-lifting
     python unified/analytics.py --compare              # regression check
+    python unified/analytics.py --fitness              # CTL / ATL / TSB
+    python unified/analytics.py --fitness --hr-rest 52
 """
 
 from __future__ import annotations
@@ -76,6 +91,20 @@ _WINDOWS = {
 }
 
 SCOPES = ("unified", "strava")
+
+# Banister TRIMP: minutes × HRr × A·e^(B·HRr). These are the coefficients from
+# the original male cohort; the female-cohort values are A=0.86, B=1.67. The
+# choice scales every day by roughly the same factor, so it moves the absolute
+# numbers but barely the shape of CTL/ATL/TSB.
+_TRIMP_A, _TRIMP_B = 0.64, 1.92
+
+# Resting HR is not in either lane — daily monitoring is deliberately not
+# ingested — so it is an assumption, overridable with --hr-rest. Max HR is
+# measured: the 99th percentile of per-activity max_hr, which ignores the odd
+# optical-sensor spike that a plain MAX would take.
+DEFAULT_HR_REST = 55.0
+
+_CTL_DAYS, _ATL_DAYS = 42, 7
 
 
 class UnknownSportError(ValueError):
@@ -324,6 +353,123 @@ def compare_scopes(unit: str = "mi", tolerance: float = 0.001) -> pd.DataFrame:
     return conn.execute(sql).df()
 
 
+# ── Physiological load ─────────────────────────────────────────────────────────
+
+
+def observed_hr_max() -> float:
+    """99th percentile of per-activity max HR — the measured ceiling."""
+    return float(
+        conn.execute(
+            "SELECT quantile_cont(max_hr, 0.99) FROM activities_unified_clean"
+        ).fetchone()[0]
+    )
+
+
+def activity_stress(
+    hr_rest: float = DEFAULT_HR_REST,
+    hr_max: float | None = None,
+) -> pd.DataFrame:
+    """
+    Banister TRIMP for every activity with an average heart rate.
+
+    One row per probable *session*: rows sharing a ``session_group`` (the
+    cross-source lifting pairs) keep only their highest-TRIMP row, so a session
+    recorded by both the watch and Hevy is counted once. Every other activity is
+    its own group and passes through.
+
+    Returns
+    -------
+    pd.DataFrame
+        activity_uid, activity_date, sport_canonical, name, moving_sec, avg_hr,
+        hrr (heart-rate reserve fraction), trimp.
+    """
+    hr_max = observed_hr_max() if hr_max is None else hr_max
+    if hr_max <= hr_rest:
+        raise ValueError(f"hr_max ({hr_max}) must exceed hr_rest ({hr_rest})")
+
+    sql = f"""
+        WITH a AS (
+            SELECT activity_uid, activity_date, sport_canonical, name,
+                   moving_sec, avg_hr,
+                   COALESCE(session_group, activity_uid::VARCHAR) AS grp,
+                   GREATEST(0.0, LEAST(1.0,
+                       (avg_hr - {hr_rest}) / ({hr_max} - {hr_rest}))) AS hrr
+            FROM   activities_unified_clean
+            WHERE  avg_hr IS NOT NULL AND moving_sec > 0
+        ),
+        t AS (
+            SELECT *, moving_sec / 60.0 * hrr
+                      * {_TRIMP_A} * exp({_TRIMP_B} * hrr) AS trimp
+            FROM a
+        )
+        SELECT activity_uid, activity_date, sport_canonical, name,
+               moving_sec, avg_hr, ROUND(hrr, 3) AS hrr, ROUND(trimp, 1) AS trimp
+        FROM t
+        QUALIFY row_number() OVER (PARTITION BY grp ORDER BY trimp DESC) = 1
+        ORDER BY activity_date
+    """
+    return conn.execute(sql).df()
+
+
+def stress_coverage() -> dict:
+    """What TRIMP cannot see: activities with no heart rate, by sport."""
+    rows = conn.execute("""
+        SELECT sport_canonical, COUNT(*)
+        FROM   activities_unified_clean
+        WHERE  avg_hr IS NULL
+        GROUP BY 1 ORDER BY 2 DESC
+    """).fetchall()
+    return {s: int(n) for s, n in rows}
+
+
+def fitness_fatigue(
+    hr_rest: float = DEFAULT_HR_REST,
+    hr_max: float | None = None,
+    through: str | pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """
+    Daily fitness (CTL), fatigue (ATL) and form (TSB) from TRIMP.
+
+    The calendar is continuous from the first activity to *through* (default
+    today), with rest days as zero load — that is what makes fitness decay
+    through a layoff, and why this cannot reuse the rolling-distance frames,
+    which carry only active days.
+
+    Form is yesterday's CTL minus yesterday's ATL, the conventional definition:
+    how fresh you are walking into today, before today's session.
+
+    The series starts from zero, so the first ~6 weeks of 2019 understate CTL
+    while the 42-day average fills. Nothing after that is affected.
+
+    Returns
+    -------
+    pd.DataFrame
+        date, load, ctl, atl, tsb, ramp_7d (CTL change over the past week).
+    """
+    st = activity_stress(hr_rest, hr_max)
+    if st.empty:
+        return pd.DataFrame(columns=["date", "load", "ctl", "atl", "tsb", "ramp_7d"])
+
+    daily = st.groupby(pd.to_datetime(st["activity_date"]))["trimp"].sum()
+    end = pd.Timestamp(through) if through is not None else pd.Timestamp.today()
+    end = max(end.normalize(), daily.index.max())
+    load = daily.reindex(pd.date_range(daily.index.min(), end), fill_value=0.0)
+
+    ctl = load.ewm(alpha=1 / _CTL_DAYS, adjust=False).mean()
+    atl = load.ewm(alpha=1 / _ATL_DAYS, adjust=False).mean()
+    out = pd.DataFrame(
+        {
+            "date": load.index.date,
+            "load": load.round(1).values,
+            "ctl": ctl.round(1).values,
+            "atl": atl.round(1).values,
+            "tsb": (ctl - atl).shift(1).fillna(0).round(1).values,
+            "ramp_7d": (ctl - ctl.shift(7)).round(1).values,
+        }
+    )
+    return out
+
+
 # ── Pretty printers ────────────────────────────────────────────────────────────
 
 _HEAD = f"  {'Date':<12} {'Daily':>9} {'7 day':>9} {'28 day':>9} {'90 day':>9}"
@@ -412,6 +558,38 @@ def print_training_load_summary(
     print(
         f"\n  'G-only' is Garmin-only: distance no Strava analysis can see.\n"
         f"  Distances in {unit}.\n"
+    )
+
+
+def print_fitness(tail: int = 30, hr_rest: float = DEFAULT_HR_REST) -> None:
+    """Print the last *tail* days of CTL / ATL / TSB."""
+    hr_max = observed_hr_max()
+    df = fitness_fatigue(hr_rest, hr_max)
+    st = activity_stress(hr_rest, hr_max)
+    missing = stress_coverage()
+
+    print("\n── Fitness / fatigue / form (TRIMP) ───────────────────────")
+    print(
+        f"  HR rest {hr_rest:.0f} (assumed — override with --hr-rest) · "
+        f"HR max {hr_max:.0f} (99th pct of observed)"
+    )
+    print(
+        f"  {len(st):,} sessions scored. No heart rate, so no load: "
+        f"{sum(missing.values())} activities ("
+        + ", ".join(f"{s} {n}" for s, n in list(missing.items())[:4])
+        + ")."
+    )
+    print(f"  {'Date':<12} {'Load':>7} {'CTL':>7} {'ATL':>7} {'TSB':>7} {'Ramp':>7}")
+    print("  " + "─" * 50)
+    for _, r in df.tail(tail).iterrows():
+        print(
+            f"  {str(r['date']):<12} {r['load']:>7.1f} {r['ctl']:>7.1f}"
+            f" {r['atl']:>7.1f} {r['tsb']:>7.1f} {r['ramp_7d']:>7.1f}"
+        )
+    print(
+        f"\n  CTL = {_CTL_DAYS}-day EWMA of daily TRIMP (fitness), ATL = "
+        f"{_ATL_DAYS}-day (fatigue),\n  TSB = yesterday's CTL − ATL (form). "
+        f"Rest days count as zero.\n"
     )
 
 
@@ -515,8 +693,22 @@ if __name__ == "__main__":
         help="Residual treated as noise by --compare, after coverage and "
         "distance precedence are subtracted. Default 0.001 (float noise).",
     )
+    parser.add_argument(
+        "--fitness", action="store_true", help="CTL / ATL / TSB from heart rate"
+    )
+    parser.add_argument(
+        "--hr-rest",
+        type=float,
+        default=DEFAULT_HR_REST,
+        metavar="BPM",
+        help=f"Resting HR for TRIMP (default {DEFAULT_HR_REST:.0f}; not in the data)",
+    )
     args = parser.parse_args()
     exclude = not args.include_lifting
+
+    if args.fitness:
+        print_fitness(args.tail, args.hr_rest)
+        sys.exit(0)
 
     if args.compare:
         df = compare_scopes(unit=args.unit, tolerance=args.tolerance)

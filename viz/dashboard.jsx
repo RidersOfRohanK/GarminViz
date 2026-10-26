@@ -528,6 +528,217 @@ function CoverageChart({ coverage, unit }) {
   );
 }
 
+// ── Fitness / fatigue / form ──────────────────────────────────────────────────
+// CTL and ATL share a unit (TRIMP per day) so they share an axis. Form (TSB) is
+// a difference that goes negative, so it gets its own panel with a zero line —
+// same x positions, one crosshair across both.
+
+const FF_SERIES = [
+  { key: "ctl", label: "Fitness (CTL)", short: "Fitness", slot: 1 },
+  { key: "atl", label: "Fatigue (ATL)", short: "Fatigue", slot: 2 },
+];
+
+function FitnessChart({ rows, model }) {
+  const [hover, setHover] = useState(null);
+  const svgRef = useRef(null);
+  const W = 960;
+  const H1 = 260;
+  const H2 = 140;
+  const M = { top: 14, right: 72, bottom: 26, left: 48 };
+
+  const geo = useMemo(() => {
+    const max = Math.max(...rows.flatMap((r) => [r.ctl ?? 0, r.atl ?? 0]), 1);
+    const tsbs = rows.map((r) => r.tsb ?? 0);
+    const tAbs = Math.ceil(Math.max(10, ...tsbs.map(Math.abs)) / 10) * 10;
+    const x = linear(0, Math.max(rows.length - 1, 1), M.left, W - M.right);
+    const y = linear(0, max * 1.08, H1 - M.bottom, M.top);
+    const y2 = linear(-tAbs * 1.1, tAbs * 1.1, H2 - M.bottom, M.top);
+    const line = (key, yy) =>
+      rows.map((r, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${yy(r[key] ?? 0).toFixed(1)}`).join(" ");
+    const last = rows[rows.length - 1] || {};
+    const ends = declutter(FF_SERIES.map((s) => ({ ...s, cy: y(last[s.key] ?? 0) })));
+    return { x, y, y2, max, tAbs, line, ends };
+  }, [rows]);
+
+  const onMove = useCallback(
+    (e) => {
+      const svg = svgRef.current;
+      if (!svg || !rows.length) return;
+      const box = svg.getBoundingClientRect();
+      const i = Math.round(geo.x.invert(((e.clientX - box.left) / box.width) * W));
+      if (i >= 0 && i < rows.length) setHover(i);
+    },
+    [rows, geo]
+  );
+
+  if (!rows.length) return null;
+  const { x, y, y2, max, tAbs, line, ends } = geo;
+  const hv = hover === null ? null : rows[hover];
+  const xTicks = tickIndices(rows.length).map((i, k, arr) => (
+    <text
+      key={i}
+      x={x(i)}
+      y={H2 - 8}
+      className="tick"
+      textAnchor={k === 0 ? "start" : k === arr.length - 1 ? "end" : "middle"}
+    >
+      {rows.length > 120 ? monthYear(rows[i].date) : shortDate(rows[i].date)}
+    </text>
+  ));
+  const noHr = Object.values(model.no_hr).reduce((a, b) => a + b, 0);
+
+  return (
+    <figure className="chart">
+      <figcaption className="chart-head">
+        <h3>Fitness, fatigue and form</h3>
+        <p>
+          Daily load is Banister TRIMP from duration and average HR, every sport
+          including lifting (one row per session). Fitness is its 42-day
+          weighted average, fatigue its 7-day; form is yesterday's fitness minus
+          fatigue. Rest days count as zero, so fitness decays through a layoff.
+        </p>
+      </figcaption>
+
+      <div className="legend">
+        {FF_SERIES.map((s) => (
+          <span key={s.key} className="legend-item">
+            <span className="swatch" style={{ background: `var(--series-${s.slot})` }} />
+            {s.label}
+          </span>
+        ))}
+        <span className="legend-item">
+          <span className="swatch" style={{ background: "var(--series-3)" }} />
+          Form (TSB) — lower panel
+        </span>
+      </div>
+
+      <div className="svg-wrap" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+        <svg
+          ref={svgRef}
+          viewBox={`0 0 ${W} ${H1}`}
+          role="img"
+          aria-label={`Fitness and fatigue from ${rows[0].date} to ${rows[rows.length - 1].date}`}
+        >
+          {ticks(max, 4).map((t) => (
+            <g key={t}>
+              <line x1={M.left} x2={W - M.right} y1={y(t)} y2={y(t)} className="grid" />
+              <text x={M.left - 8} y={y(t)} className="tick" textAnchor="end" dy="0.32em">
+                {fmt(t, 0)}
+              </text>
+            </g>
+          ))}
+          <line x1={M.left} x2={W - M.right} y1={H1 - M.bottom} y2={H1 - M.bottom} className="axis" />
+          {hv && <line x1={x(hover)} x2={x(hover)} y1={M.top} y2={H1 - M.bottom} className="crosshair" />}
+          {FF_SERIES.map((s) => (
+            <path
+              key={s.key}
+              d={line(s.key, y)}
+              fill="none"
+              stroke={`var(--series-${s.slot})`}
+              strokeWidth="2"
+              strokeLinejoin="round"
+            />
+          ))}
+          {hv &&
+            FF_SERIES.map((s) => (
+              <circle
+                key={s.key}
+                cx={x(hover)}
+                cy={y(hv[s.key] ?? 0)}
+                r="4.5"
+                fill={`var(--series-${s.slot})`}
+                stroke="var(--surface-1)"
+                strokeWidth="2"
+              />
+            ))}
+          {ends.map((e) => (
+            <text key={e.key} x={W - M.right + 8} y={e.cy} className="end-label" dy="0.32em">
+              {e.short}
+            </text>
+          ))}
+        </svg>
+
+        <svg viewBox={`0 0 ${W} ${H2}`} role="img" aria-label="Form (TSB) over the same period">
+          {[-tAbs, 0, tAbs].map((t) => (
+            <g key={t}>
+              <line
+                x1={M.left}
+                x2={W - M.right}
+                y1={y2(t)}
+                y2={y2(t)}
+                className={t === 0 ? "axis" : "grid"}
+              />
+              <text x={M.left - 8} y={y2(t)} className="tick" textAnchor="end" dy="0.32em">
+                {t > 0 ? "+" : ""}
+                {fmt(t, 0)}
+              </text>
+            </g>
+          ))}
+          <text x={W - M.right + 8} y={y2(tAbs * 0.6)} className="tick" dy="0.32em">
+            fresher
+          </text>
+          <text x={W - M.right + 8} y={y2(-tAbs * 0.6)} className="tick" dy="0.32em">
+            more tired
+          </text>
+          {hv && <line x1={x(hover)} x2={x(hover)} y1={M.top} y2={H2 - M.bottom} className="crosshair" />}
+          <path
+            d={line("tsb", y2)}
+            fill="none"
+            stroke="var(--series-3)"
+            strokeWidth="2"
+            strokeLinejoin="round"
+          />
+          {hv && (
+            <circle
+              cx={x(hover)}
+              cy={y2(hv.tsb ?? 0)}
+              r="4.5"
+              fill="var(--series-3)"
+              stroke="var(--surface-1)"
+              strokeWidth="2"
+            />
+          )}
+          {xTicks}
+        </svg>
+
+        {hv && (
+          <div
+            className="tooltip"
+            style={{
+              left: `${(x(hover) / W) * 100}%`,
+              transform: x(hover) > W * 0.6 ? "translate(-104%, 0)" : "translate(4%, 0)",
+            }}
+          >
+            <div className="tt-date">{hv.date}</div>
+            {FF_SERIES.map((s) => (
+              <div key={s.key} className="tt-row">
+                <span className="swatch" style={{ background: `var(--series-${s.slot})` }} />
+                <span className="tt-label">{s.short}</span>
+                <span className="tt-val">{fmt(hv[s.key])}</span>
+              </div>
+            ))}
+            <div className="tt-row">
+              <span className="swatch" style={{ background: "var(--series-3)" }} />
+              <span className="tt-label">Form</span>
+              <span className="tt-val">{fmt(hv.tsb)}</span>
+            </div>
+            <div className="tt-row tt-sep">
+              <span className="tt-label">load that day</span>
+              <span className="tt-val">{fmt(hv.load, 0)}</span>
+            </div>
+          </div>
+        )}
+      </div>
+      <p className="hover-note">
+        Resting HR {fmt(model.hr_rest, 0)} is assumed (not in the data; override
+        with <code>--hr-rest</code>), max HR {fmt(model.hr_max, 0)} is the 99th
+        percentile observed. {noHr} activities have no heart rate and carry no
+        load — mostly manual lifting entries.
+      </p>
+    </figure>
+  );
+}
+
 // ── Table view — the relief for sub-3:1 series and the a11y fallback ──────────
 
 function TableView({ rows, unit }) {
@@ -580,13 +791,20 @@ function App() {
   const [active, setActive] = useState(["r7", "r28", "r90"]);
   const [showTable, setShowTable] = useState(false);
 
-  const rows = useMemo(() => {
+  // One cutoff for every chart, anchored on the last activity so "90 days"
+  // means the same window in each panel.
+  const cutoff = useMemo(() => {
     const r = RANGES.find((x) => x.key === range);
-    if (!r.days) return D.rolling;
-    const cutoff = new Date(D.rolling[D.rolling.length - 1]?.date + "T00:00:00");
-    cutoff.setDate(cutoff.getDate() - r.days);
-    return D.rolling.filter((x) => new Date(x.date + "T00:00:00") >= cutoff);
+    if (!r.days) return null;
+    const c = new Date(D.rolling[D.rolling.length - 1]?.date + "T00:00:00");
+    c.setDate(c.getDate() - r.days);
+    return c;
   }, [range]);
+  const since = (list) =>
+    cutoff ? list.filter((x) => new Date(x.date + "T00:00:00") >= cutoff) : list;
+
+  const rows = useMemo(() => since(D.rolling), [cutoff]);
+  const fitness = useMemo(() => since(D.fitness), [cutoff]);
 
   const latest = rows[rows.length - 1] || {};
   const windowTotal = rows.reduce((a, r) => a + (r.daily ?? 0), 0);
@@ -669,6 +887,7 @@ function App() {
         />
       </section>
 
+      <FitnessChart rows={fitness} model={D.load_model} />
       <RollingChart rows={rows} active={active} unit={D.unit} />
       <DailyChart rows={rows} unit={D.unit} />
       {showTable && <TableView rows={rows} unit={D.unit} />}
