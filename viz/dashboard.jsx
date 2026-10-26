@@ -528,6 +528,54 @@ function CoverageChart({ coverage, unit }) {
   );
 }
 
+// ── Last run ──────────────────────────────────────────────────────────────────
+
+const pace = (m) =>
+  m === null || m === undefined ? "—" : `${Math.floor(m)}:${String(Math.round((m % 1) * 60)).padStart(2, "0")}`;
+
+function LastRun({ run, unit, limit }) {
+  if (!run) return null;
+  const cells = [
+    ["Distance", fmt(run.distance, 2), unit],
+    ["Pace", pace(run.pace_min), `/${unit}`],
+    ["Moving", fmt(run.moving_min, 0), "min"],
+    ["Avg / max HR", `${fmt(run.avg_hr, 0)} / ${fmt(run.max_hr, 0)}`, "bpm"],
+    ["Load", fmt(run.trimp, 0), "TRIMP"],
+    ["Efficiency", fmt(run.ef, 3), "EF"],
+    [
+      "Decoupling",
+      run.dec === null ? "—" : `${fmt(run.dec, 1)}%`,
+      run.dec === null ? "" : run.dec <= limit ? "coupled" : "drifted",
+    ],
+    ["Form going in", fmt(run.tsb, 1), "TSB"],
+  ];
+  return (
+    <section className="chart">
+      <div className="chart-head">
+        <h3>
+          Last run · {run.name}
+        </h3>
+        <p>
+          {run.date} · source <code>{run.source}</code>
+          {run.te !== null && <> · training effect {fmt(run.te, 1)}</>}
+          {run.steady === false && <> · unsteady pacing, so decoupling is not a clean drift reading</>}
+        </p>
+      </div>
+      <div className="mini-grid">
+        {cells.map(([label, value, u]) => (
+          <div key={label} className="mini">
+            <span className="stat-label">{label}</span>
+            <span className="mini-value">
+              {value}
+              {u && <span className="stat-unit">{u}</span>}
+            </span>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 // ── Fitness / fatigue / form ──────────────────────────────────────────────────
 // CTL and ATL share a unit (TRIMP per day) so they share an axis. Form (TSB) is
 // a difference that goes negative, so it gets its own panel with a zero line —
@@ -1117,6 +1165,7 @@ function App() {
         />
       </section>
 
+      <LastRun run={D.last_run} unit={D.unit} limit={D.load_model.decoupling_limit} />
       <FitnessChart rows={fitness} model={D.load_model} />
       <RollingChart rows={rows} active={active} unit={D.unit} />
       <DailyChart rows={rows} unit={D.unit} />

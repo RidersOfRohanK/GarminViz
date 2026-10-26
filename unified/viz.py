@@ -141,6 +141,28 @@ def collect(
         for _, r in dec.iterrows()
     ]
 
+    lr = analytics.last_run(unit, hr_rest)
+    last = None
+    if lr is not None:
+        last = {
+            "date": str(lr["activity_date"])[:10],
+            "name": lr["name"],
+            "source": lr["source"],
+            "distance": _num(lr["distance"]),
+            "moving_min": _num(lr["moving_sec"] / 60),
+            "pace_min": _num(lr["pace_min"]),
+            "avg_hr": _num(lr["avg_hr"]),
+            "max_hr": _num(lr["max_hr"]),
+            "te": _num(lr["total_training_effect"]),
+            "trimp": _num(lr["trimp"]),
+            "ef": _num(lr["ef"]),
+            "dec": _num(lr["decoupling_pct"]),
+            "steady": lr["steady"],
+            "ctl": _num(lr["ctl"]),
+            "atl": _num(lr["atl"]),
+            "tsb": _num(lr["tsb"]),
+        }
+
     return {
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "unit": unit,
@@ -149,6 +171,7 @@ def collect(
         "sports": sports_out,
         "fitness": fitness,
         "decoupling": decoupling,
+        "last_run": last,
         "load_model": {
             "hr_rest": hr_rest,
             "hr_max": _num(hr_max),
@@ -255,6 +278,10 @@ h1 { margin: 0 0 8px; font-size: 2rem; font-weight: 650; letter-spacing: -.02em;
 .stat-value { font-size: 1.7rem; font-weight: 600; letter-spacing: -.02em; line-height: 1.1; }
 .stat-unit { font-size: .85rem; font-weight: 500; color: var(--text-secondary); margin-left: 4px; }
 .stat-note { font-size: .78rem; color: var(--text-secondary); }
+.mini-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px 18px; padding-bottom: 6px; }
+@media (min-width: 720px) { .mini-grid { grid-template-columns: repeat(4, 1fr); } }
+.mini { display: flex; flex-direction: column; gap: 2px; }
+.mini-value { font-size: 1.25rem; font-weight: 600; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
 
 /* ── charts ── */
 .chart { margin: 0 0 28px; background: var(--surface-1);

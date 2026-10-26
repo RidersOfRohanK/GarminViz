@@ -58,6 +58,7 @@ compare_scopes(unit, tolerance)              unified vs Strava-only regression
 activity_stress(hr_rest, hr_max)             per-activity TRIMP
 fitness_fatigue(hr_rest, hr_max, through)    daily CTL / ATL / TSB
 aerobic_decoupling(min_moving_sec, ...)      per-run Pa:HR and efficiency factor
+last_run(unit)                               the most recent run, summarised
 
 CLI
 ---
@@ -72,6 +73,7 @@ CLI
     python unified/analytics.py --fitness              # CTL / ATL / TSB
     python unified/analytics.py --fitness --hr-rest 52
     python unified/analytics.py --decoupling           # Pa:HR per steady run
+    python unified/analytics.py --last-run
 """
 
 from __future__ import annotations
@@ -586,6 +588,43 @@ def aerobic_decoupling(
     return df
 
 
+def last_run(unit: str = "mi", hr_rest: float = DEFAULT_HR_REST) -> dict | None:
+    """The most recent run with its load, efficiency and the form going into it."""
+    _validate(unit, None, "unified")
+    row = conn.execute(f"""
+        SELECT activity_uid, activity_date, start_local, name, source,
+               distance_m / {_UNITS[unit]} AS distance, moving_sec,
+               moving_sec / 60.0 / NULLIF(distance_m / {_UNITS[unit]}, 0) AS pace_min,
+               avg_hr, max_hr, avg_cadence, elevation_gain_m,
+               total_training_effect
+        FROM   activities_unified_clean
+        WHERE  sport_canonical = 'running' AND distance_m > 0
+        ORDER BY start_utc DESC LIMIT 1
+    """).df()
+    if row.empty:
+        return None
+    r = row.iloc[0].to_dict()
+
+    st = activity_stress(hr_rest)
+    hit = st[st["activity_uid"] == r["activity_uid"]]
+    r["trimp"] = float(hit["trimp"].iloc[0]) if not hit.empty else None
+
+    dec = aerobic_decoupling()
+    hit = dec[dec["activity_uid"] == r["activity_uid"]]
+    r["ef"] = float(hit["ef"].iloc[0]) if not hit.empty else None
+    r["decoupling_pct"] = (
+        float(hit["decoupling_pct"].iloc[0]) if not hit.empty else None
+    )
+    r["steady"] = bool(hit["steady"].iloc[0]) if not hit.empty else None
+
+    ff = fitness_fatigue(hr_rest)
+    on = ff[ff["date"] == r["activity_date"].date()] if not ff.empty else ff
+    for k in ("ctl", "atl", "tsb"):
+        r[k] = float(on[k].iloc[0]) if not on.empty else None
+    r["unit"] = unit
+    return r
+
+
 # ── Pretty printers ────────────────────────────────────────────────────────────
 
 _HEAD = f"  {'Date':<12} {'Daily':>9} {'7 day':>9} {'28 day':>9} {'90 day':>9}"
@@ -752,6 +791,34 @@ def print_decoupling(tail: int = 30) -> None:
     )
 
 
+def print_last_run(unit: str = "mi", hr_rest: float = DEFAULT_HR_REST) -> None:
+    r = last_run(unit, hr_rest)
+    if r is None:
+        print("No runs found.")
+        return
+
+    def f(v, spec=".1f", suffix=""):
+        return "—" if v is None or v != v else f"{v:{spec}}{suffix}"
+
+    pace = r["pace_min"]
+    pace_s = (
+        "—"
+        if pace is None or pace != pace
+        else f"{int(pace)}:{round(pace % 1 * 60):02d}"
+    )
+    print(f"\n── Last run · {r['activity_date'].date()} · {r['name']} ──")
+    print(f"  Distance   {f(r['distance'], '.2f')} {unit}   pace {pace_s} /{unit}")
+    print(f"  Moving     {r['moving_sec'] / 60:.0f} min   source {r['source']}")
+    print(f"  HR         avg {f(r['avg_hr'], '.0f')} · max {f(r['max_hr'], '.0f')}")
+    print(
+        f"  Load       TRIMP {f(r['trimp'])} · training effect {f(r['total_training_effect'])}"
+    )
+    print(
+        f"  Efficiency EF {f(r['ef'], '.3f')} · decoupling {f(r['decoupling_pct'], '.1f', '%')}"
+    )
+    print(f"  Form       CTL {f(r['ctl'])} · ATL {f(r['atl'])} · TSB {f(r['tsb'])}\n")
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 
@@ -858,6 +925,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--decoupling", action="store_true", help="Aerobic decoupling per run"
     )
+    parser.add_argument("--last-run", action="store_true", help="Most recent run")
     parser.add_argument(
         "--hr-rest",
         type=float,
@@ -873,6 +941,9 @@ if __name__ == "__main__":
         sys.exit(0)
     if args.decoupling:
         print_decoupling(args.tail)
+        sys.exit(0)
+    if args.last_run:
+        print_last_run(args.unit, args.hr_rest)
         sys.exit(0)
 
     if args.compare:
