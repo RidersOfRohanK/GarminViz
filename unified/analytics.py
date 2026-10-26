@@ -31,7 +31,7 @@ unified view keeps both rows flagged `dedupe_pending`.
 
 All queries are DuckDB window functions — no new packages.
 
-Beyond distance, a physiological model (added 2026-10-25, from ideas.txt):
+Beyond distance, two physiological models (added 2026-10-25, from ideas.txt):
 
 **Fitness / fatigue / form** (CTL / ATL / TSB). Each activity's stress is
 Banister TRIMP from duration and average heart rate, so it works on every sport
@@ -42,6 +42,13 @@ Lifting is included here, deduplicated by ``session_group`` (one row per
 probable session, the highest TRIMP wins), because lifting is real fatigue even
 though it carries no distance.
 
+**Aerobic decoupling** (Pa:HR) and **efficiency factor** per run, from
+``streams_unified``. The first 10 minutes are dropped as warm-up — HR lags pace
+there and inflates the first half's efficiency — and the rest is split at the
+halfway point of moving time. Only steady outdoor runs feed the trend: a run
+whose halves differ in speed by more than 10% is an interval or progression
+session, and the ratio stops meaning aerobic drift.
+
 Public API
 ----------
 rolling_load(sports, unit, scope, ...)       daily + 7/28/90-day rolling distance
@@ -50,6 +57,7 @@ training_load_summary(...)                   per-year view of what Garmin adds
 compare_scopes(unit, tolerance)              unified vs Strava-only regression
 activity_stress(hr_rest, hr_max)             per-activity TRIMP
 fitness_fatigue(hr_rest, hr_max, through)    daily CTL / ATL / TSB
+aerobic_decoupling(min_moving_sec, ...)      per-run Pa:HR and efficiency factor
 
 CLI
 ---
@@ -63,6 +71,7 @@ CLI
     python unified/analytics.py --compare              # regression check
     python unified/analytics.py --fitness              # CTL / ATL / TSB
     python unified/analytics.py --fitness --hr-rest 52
+    python unified/analytics.py --decoupling           # Pa:HR per steady run
 """
 
 from __future__ import annotations
@@ -105,6 +114,13 @@ _TRIMP_A, _TRIMP_B = 0.64, 1.92
 DEFAULT_HR_REST = 55.0
 
 _CTL_DAYS, _ATL_DAYS = 42, 7
+
+# Aerobic decoupling thresholds. 5% is the conventional line between a run the
+# aerobic system handled and one it did not (Friel, TrainingPeaks).
+_WARMUP_SEC = 600
+_DECOUPLING_LIMIT_PCT = 5.0
+_STEADY_SPEED_DIFF = 0.10
+_MOVING_MS = 1.0  # below this the sample is a stop, not slow running
 
 
 class UnknownSportError(ValueError):
@@ -470,6 +486,106 @@ def fitness_fatigue(
     return out
 
 
+# ── Aerobic decoupling ─────────────────────────────────────────────────────────
+
+
+def aerobic_decoupling(
+    min_moving_sec: int = 1800,
+    warmup_sec: int = _WARMUP_SEC,
+) -> pd.DataFrame:
+    """
+    Per-run Pa:HR decoupling and efficiency factor from the streams.
+
+    For each run of at least *min_moving_sec*:
+
+    1. Per-sample ``dt`` is capped at 10 s, matching the time-weighted HR used
+       in the Garmin transform, so a paused watch does not weigh one sample as
+       minutes of running.
+    2. Samples below 1 m/s (stops) and implausible HR are dropped; speed comes
+       from the distance stream, which both lanes carry, rather than the speed
+       stream, which 30% of Garmin records lack.
+    3. The first *warmup_sec* of moving time is discarded.
+    4. The remainder splits at its moving-time midpoint. Each half's efficiency
+       factor is its speed (m/min) over its time-weighted mean HR.
+
+    ``decoupling_pct = (EF₁ − EF₂) / EF₁ × 100``. Positive means HR drifted up
+    relative to pace. ``steady`` marks runs whose halves are within 10% on
+    speed, the only ones where the ratio measures aerobic drift rather than a
+    workout's structure; ``indoor`` marks treadmill runs, whose pace comes from
+    a wrist or footpod estimate.
+
+    Returns
+    -------
+    pd.DataFrame
+        activity_uid, activity_date, name, moving_sec, avg_speed_ms, avg_hr,
+        ef, ef_1, ef_2, decoupling_pct, speed_diff_pct, steady, indoor, coupled.
+    """
+    sql = f"""
+        WITH runs AS (
+            SELECT activity_uid, activity_date, name, moving_sec,
+                   COALESCE(trainer, FALSE)
+                     OR COALESCE(garmin_sub_sport = 'treadmill', FALSE) AS indoor
+            FROM   activities_unified_clean
+            WHERE  sport_canonical = 'running'
+              AND  moving_sec >= {int(min_moving_sec)}
+              AND  avg_hr IS NOT NULL
+        ),
+        s AS (
+            SELECT st.activity_uid, st.ts_utc, st.heart_rate,
+                   LEAST(epoch(lead(st.ts_utc) OVER w) - epoch(st.ts_utc), 10) AS dt,
+                   lead(st.distance) OVER w - st.distance AS dd
+            FROM   streams_unified st JOIN runs USING (activity_uid)
+            WINDOW w AS (PARTITION BY st.activity_uid ORDER BY st.ts_utc)
+        ),
+        moving AS (
+            SELECT *, SUM(dt) OVER (PARTITION BY activity_uid ORDER BY ts_utc) AS cum
+            FROM   s
+            WHERE  dt > 0 AND dd / dt >= {_MOVING_MS}
+              AND  heart_rate BETWEEN 60 AND 230
+        ),
+        body AS (
+            SELECT *, SUM(dt) OVER (PARTITION BY activity_uid) AS body_sec
+            FROM   moving WHERE cum > {int(warmup_sec)}
+        ),
+        halves AS (
+            SELECT activity_uid,
+                   (cum - {int(warmup_sec)} > body_sec / 2)::INT AS half,
+                   SUM(dd) / SUM(dt)                AS spd,
+                   SUM(heart_rate * dt) / SUM(dt)   AS hr,
+                   SUM(dd) AS dist, SUM(dt) AS secs,
+                   SUM(heart_rate * dt) AS hr_dt
+            FROM   body GROUP BY ALL
+        ),
+        j AS (
+            SELECT r.*, a.spd AS spd1, b.spd AS spd2,
+                   a.spd * 60 / a.hr AS ef_1, b.spd * 60 / b.hr AS ef_2,
+                   (a.dist + b.dist) / (a.secs + b.secs) AS spd,
+                   (a.hr_dt + b.hr_dt) / (a.secs + b.secs) AS hr,
+                   a.secs + b.secs AS body_sec
+            FROM halves a
+            JOIN halves b ON b.activity_uid = a.activity_uid AND b.half = 1
+            JOIN runs r   ON r.activity_uid = a.activity_uid
+            WHERE a.half = 0
+        )
+        SELECT activity_uid, activity_date, name, moving_sec,
+               ROUND(spd, 3)                               AS avg_speed_ms,
+               ROUND(hr, 1)                                AS avg_hr,
+               ROUND(spd * 60 / hr, 3)                     AS ef,
+               ROUND(ef_1, 3) AS ef_1, ROUND(ef_2, 3) AS ef_2,
+               ROUND((ef_1 - ef_2) / ef_1 * 100, 2)        AS decoupling_pct,
+               ROUND((spd2 - spd1) / spd1 * 100, 1)        AS speed_diff_pct,
+               ABS(spd2 - spd1) / spd1 <= {_STEADY_SPEED_DIFF}  AS steady,
+               indoor
+        FROM j
+        -- both halves need real substance, or one stray minute is a "half"
+        WHERE body_sec >= {int(min_moving_sec) - int(warmup_sec)} * 0.6
+        ORDER BY activity_date
+    """
+    df = conn.execute(sql).df()
+    df["coupled"] = df["decoupling_pct"] <= _DECOUPLING_LIMIT_PCT
+    return df
+
+
 # ── Pretty printers ────────────────────────────────────────────────────────────
 
 _HEAD = f"  {'Date':<12} {'Daily':>9} {'7 day':>9} {'28 day':>9} {'90 day':>9}"
@@ -593,6 +709,49 @@ def print_fitness(tail: int = 30, hr_rest: float = DEFAULT_HR_REST) -> None:
     )
 
 
+def print_decoupling(tail: int = 30) -> None:
+    """Print per-run decoupling, most recent last, plus a per-year trend."""
+    df = aerobic_decoupling()
+    if df.empty:
+        print("No qualifying runs.")
+        return
+    trend = df[df["steady"] & ~df["indoor"]]
+
+    print("\n── Aerobic decoupling (Pa:HR) ─────────────────────────────")
+    print(
+        f"  {len(df)} runs ≥ 30 min with HR streams · {len(trend)} steady outdoor "
+        f"(trend) · first {_WARMUP_SEC // 60} min dropped as warm-up"
+    )
+    print(f"  {'Date':<12} {'Min':>5} {'EF':>6} {'Decoup':>8} {'ΔSpeed':>8}  Run")
+    print("  " + "─" * 66)
+    for _, r in df.tail(tail).iterrows():
+        tag = "" if r["steady"] else "  (unsteady)"
+        tag += "  (indoor)" if r["indoor"] else ""
+        print(
+            f"  {str(r['activity_date'])[:10]:<12} {r['moving_sec'] / 60:>5.0f}"
+            f" {r['ef']:>6.3f} {r['decoupling_pct']:>7.1f}%"
+            f" {r['speed_diff_pct']:>7.1f}%  {str(r['name'])[:24]}{tag}"
+        )
+
+    by_year = trend.groupby(pd.to_datetime(trend["activity_date"]).dt.year).agg(
+        runs=("ef", "size"),
+        ef=("ef", "median"),
+        decoupling=("decoupling_pct", "median"),
+        coupled=("coupled", "mean"),
+    )
+    print(f"\n  {'Year':<6} {'Runs':>5} {'Med EF':>8} {'Med decoup':>11} {'≤5%':>6}")
+    print("  " + "─" * 40)
+    for y, r in by_year.iterrows():
+        print(
+            f"  {y:<6} {int(r['runs']):>5} {r['ef']:>8.3f}"
+            f" {r['decoupling']:>10.1f}% {r['coupled'] * 100:>5.0f}%"
+        )
+    print(
+        "\n  EF = speed (m/min) ÷ HR; higher is fitter. Decoupling > 5% means HR\n"
+        "  drifted up against pace — the aerobic base was not ready for that run.\n"
+    )
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 
@@ -697,6 +856,9 @@ if __name__ == "__main__":
         "--fitness", action="store_true", help="CTL / ATL / TSB from heart rate"
     )
     parser.add_argument(
+        "--decoupling", action="store_true", help="Aerobic decoupling per run"
+    )
+    parser.add_argument(
         "--hr-rest",
         type=float,
         default=DEFAULT_HR_REST,
@@ -708,6 +870,9 @@ if __name__ == "__main__":
 
     if args.fitness:
         print_fitness(args.tail, args.hr_rest)
+        sys.exit(0)
+    if args.decoupling:
+        print_decoupling(args.tail)
         sys.exit(0)
 
     if args.compare:

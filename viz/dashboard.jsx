@@ -739,6 +739,235 @@ function FitnessChart({ rows, model }) {
   );
 }
 
+// ── Aerobic decoupling + efficiency factor ────────────────────────────────────
+// Runs are irregular in time, so x is a true date scale rather than a row index.
+// Steady outdoor runs are filled; unsteady or indoor runs are hollow rings —
+// shape carries the distinction, not a second colour.
+
+const DEC_CLAMP = [-15, 25];
+
+function median(a) {
+  if (!a.length) return null;
+  const s = [...a].sort((p, q) => p - q);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+function DecouplingChart({ runs, limit, warmup }) {
+  const [hover, setHover] = useState(null);
+  const svgRef = useRef(null);
+  const W = 960;
+  const H1 = 220;
+  const H2 = 200;
+  const M = { top: 14, right: 72, bottom: 26, left: 48 };
+
+  const geo = useMemo(() => {
+    const t = runs.map((r) => new Date(r.date + "T00:00:00").getTime());
+    const t0 = Math.min(...t);
+    const t1 = Math.max(...t);
+    const pad = (t1 - t0) * 0.01 || 86400000;
+    const x = linear(t0 - pad, t1 + pad, M.left, W - M.right);
+    const efs = runs.map((r) => r.ef);
+    const lo = Math.min(...efs);
+    const hi = Math.max(...efs);
+    const yEf = linear(lo - 0.05, hi + 0.05, H1 - M.bottom, M.top);
+    const yDec = linear(DEC_CLAMP[0], DEC_CLAMP[1], H2 - M.bottom, M.top);
+    // Trailing median of the last 9 steady outdoor runs — the trend line.
+    const clean = runs.map((r, i) => ({ r, i, t: t[i] })).filter((p) => p.r.steady && !p.r.indoor);
+    const trend = clean.map((p, k) => ({
+      t: p.t,
+      v: median(clean.slice(Math.max(0, k - 8), k + 1).map((q) => q.r.ef)),
+    }));
+    const trendD = trend
+      .map((p, k) => `${k ? "L" : "M"}${x(p.t).toFixed(1)},${yEf(p.v).toFixed(1)}`)
+      .join(" ");
+    const xt = tickIndices(6, 6).map((j) => t0 + ((t1 - t0) * j) / 5);
+    const trendLast = trend.length ? trend[trend.length - 1].v : null;
+    return { t, x, yEf, yDec, lo, hi, trendD, trendLast, xt, cleanN: clean.length };
+  }, [runs]);
+
+  const onMove = useCallback(
+    (e) => {
+      const svg = svgRef.current;
+      if (!svg || !runs.length) return;
+      const box = svg.getBoundingClientRect();
+      const px = ((e.clientX - box.left) / box.width) * W;
+      let best = null;
+      let bd = Infinity;
+      geo.t.forEach((tt, i) => {
+        const d = Math.abs(geo.x(tt) - px);
+        if (d < bd) {
+          bd = d;
+          best = i;
+        }
+      });
+      setHover(bd < 24 ? best : null);
+    },
+    [runs, geo]
+  );
+
+  if (!runs.length) return <p className="empty">No runs of 30+ minutes with heart rate in this range.</p>;
+  const { t, x, yEf, yDec, lo, hi, trendD, trendLast, xt, cleanN } = geo;
+  const hv = hover === null ? null : runs[hover];
+  const clamp = (v) => Math.max(DEC_CLAMP[0], Math.min(DEC_CLAMP[1], v));
+  const dot = (r, cx, cy, i) => {
+    const solid = r.steady && !r.indoor;
+    return (
+      <circle
+        key={i}
+        cx={cx}
+        cy={cy}
+        r={hover === i ? 5.5 : 4}
+        fill={solid ? "var(--series-1)" : "var(--surface-1)"}
+        stroke={solid ? "var(--surface-1)" : "var(--series-1)"}
+        strokeWidth="1.5"
+        opacity={hover === null || hover === i ? 1 : 0.55}
+      />
+    );
+  };
+  const xLabels = (H) =>
+    xt.map((tt, k) => (
+      <text
+        key={k}
+        x={x(tt)}
+        y={H - 8}
+        className="tick"
+        textAnchor={k === 0 ? "start" : k === xt.length - 1 ? "end" : "middle"}
+      >
+        {monthYear(new Date(tt).toISOString().slice(0, 10))}
+      </text>
+    ));
+  const efTicks = [lo, (lo + hi) / 2, hi].map((v) => Math.round(v * 20) / 20);
+
+  return (
+    <figure className="chart">
+      <figcaption className="chart-head">
+        <h3>Aerobic efficiency and decoupling</h3>
+        <p>
+          Every run of 30+ minutes with HR streams, first {warmup} minutes dropped
+          as warm-up. Efficiency factor is speed (m/min) per heartbeat — higher is
+          fitter at the same effort. Decoupling compares the two halves: above{" "}
+          {limit}% means heart rate drifted up against pace. Filled dots are steady
+          outdoor runs and drive the trend; hollow ones are interval, progression
+          or treadmill runs, where the ratio reflects the workout, not the engine.
+        </p>
+      </figcaption>
+
+      <div className="legend">
+        <span className="legend-item">
+          <svg className="glyph" width="12" height="12" aria-hidden="true">
+            <circle cx="6" cy="6" r="4" fill="var(--series-1)" />
+          </svg>
+          Steady outdoor ({cleanN})
+        </span>
+        <span className="legend-item">
+          <svg className="glyph" width="12" height="12" aria-hidden="true">
+            <circle cx="6" cy="6" r="4" fill="none" stroke="var(--series-1)" strokeWidth="1.5" />
+          </svg>
+          Unsteady or indoor ({runs.length - cleanN})
+        </span>
+        <span className="legend-item">
+          <span className="swatch" style={{ background: "var(--series-2)", height: 3 }} />
+          Trend (median of last 9 steady)
+        </span>
+      </div>
+
+      <div className="svg-wrap" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+        <svg ref={svgRef} viewBox={`0 0 ${W} ${H1}`} role="img" aria-label="Efficiency factor per run over time">
+          {efTicks.map((v) => (
+            <g key={v}>
+              <line x1={M.left} x2={W - M.right} y1={yEf(v)} y2={yEf(v)} className="grid" />
+              <text x={M.left - 8} y={yEf(v)} className="tick" textAnchor="end" dy="0.32em">
+                {fmt(v, 2)}
+              </text>
+            </g>
+          ))}
+          <text x={M.left - 8} y={M.top - 4} className="tick" textAnchor="end">
+            EF
+          </text>
+          {runs.map((r, i) => dot(r, x(t[i]), yEf(r.ef), i))}
+          <path d={trendD} fill="none" stroke="var(--series-2)" strokeWidth="2" strokeLinejoin="round" />
+          {trendLast !== null && (
+            <text x={W - M.right + 8} y={yEf(trendLast)} className="end-label" dy="0.32em">
+              Trend {fmt(trendLast, 2)}
+            </text>
+          )}
+        </svg>
+
+        <svg viewBox={`0 0 ${W} ${H2}`} role="img" aria-label="Aerobic decoupling percent per run over time">
+          {[-10, 0, 10, 20].map((v) => (
+            <g key={v}>
+              <line
+                x1={M.left}
+                x2={W - M.right}
+                y1={yDec(v)}
+                y2={yDec(v)}
+                className={v === 0 ? "axis" : "grid"}
+              />
+              <text x={M.left - 8} y={yDec(v)} className="tick" textAnchor="end" dy="0.32em">
+                {v}%
+              </text>
+            </g>
+          ))}
+          <line
+            x1={M.left}
+            x2={W - M.right}
+            y1={yDec(limit)}
+            y2={yDec(limit)}
+            className="crosshair"
+          />
+          <text x={W - M.right + 8} y={yDec(limit)} className="end-label" dy="0.32em">
+            {limit}% line
+          </text>
+          {runs.map((r, i) => dot(r, x(t[i]), yDec(clamp(r.dec)), i))}
+          {xLabels(H2)}
+        </svg>
+
+        {hv && (
+          <div
+            className="tooltip"
+            style={{
+              left: `${(x(t[hover]) / W) * 100}%`,
+              transform: x(t[hover]) > W * 0.6 ? "translate(-104%, 0)" : "translate(4%, 0)",
+            }}
+          >
+            <div className="tt-date">
+              {hv.date} · {fmt(hv.min, 0)} min
+            </div>
+            <div className="tt-row">
+              <span className="tt-label">{hv.name}</span>
+            </div>
+            <div className="tt-row">
+              <span className="tt-label">Efficiency</span>
+              <span className="tt-val">{fmt(hv.ef, 3)}</span>
+            </div>
+            <div className="tt-row">
+              <span className="tt-label">Decoupling</span>
+              <span className="tt-val">{fmt(hv.dec, 1)}%</span>
+            </div>
+            <div className="tt-row tt-sep">
+              <span className="tt-label">2nd-half speed</span>
+              <span className="tt-val">
+                {hv.dspeed > 0 ? "+" : ""}
+                {fmt(hv.dspeed, 1)}%
+              </span>
+            </div>
+            {(!hv.steady || hv.indoor) && (
+              <div className="tt-row">
+                <span className="tt-label">{hv.indoor ? "indoor" : "unsteady pacing"} — not in trend</span>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      <p className="hover-note">
+        Decoupling values beyond {DEC_CLAMP[0]}% / +{DEC_CLAMP[1]}% are pinned to
+        the panel edge; the tooltip shows the true figure.
+      </p>
+    </figure>
+  );
+}
+
 // ── Table view — the relief for sub-3:1 series and the a11y fallback ──────────
 
 function TableView({ rows, unit }) {
@@ -805,6 +1034,7 @@ function App() {
 
   const rows = useMemo(() => since(D.rolling), [cutoff]);
   const fitness = useMemo(() => since(D.fitness), [cutoff]);
+  const runs = useMemo(() => since(D.decoupling), [cutoff]);
 
   const latest = rows[rows.length - 1] || {};
   const windowTotal = rows.reduce((a, r) => a + (r.daily ?? 0), 0);
@@ -891,6 +1121,11 @@ function App() {
       <RollingChart rows={rows} active={active} unit={D.unit} />
       <DailyChart rows={rows} unit={D.unit} />
       {showTable && <TableView rows={rows} unit={D.unit} />}
+      <DecouplingChart
+        runs={runs}
+        limit={D.load_model.decoupling_limit}
+        warmup={D.load_model.warmup_min}
+      />
       <CoverageChart coverage={D.coverage} unit={D.unit} />
 
       <section className="sports">

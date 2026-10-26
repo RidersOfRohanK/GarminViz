@@ -126,6 +126,21 @@ def collect(
         for _, r in ff.iterrows()
     ]
 
+    dec = analytics.aerobic_decoupling()
+    decoupling = [
+        {
+            "date": str(r["activity_date"])[:10],
+            "name": r["name"],
+            "min": _num(r["moving_sec"] / 60),
+            "ef": _num(r["ef"]),
+            "dec": _num(r["decoupling_pct"]),
+            "dspeed": _num(r["speed_diff_pct"]),
+            "steady": bool(r["steady"]),
+            "indoor": bool(r["indoor"]),
+        }
+        for _, r in dec.iterrows()
+    ]
+
     return {
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "unit": unit,
@@ -133,10 +148,13 @@ def collect(
         "coverage": coverage,
         "sports": sports_out,
         "fitness": fitness,
+        "decoupling": decoupling,
         "load_model": {
             "hr_rest": hr_rest,
             "hr_max": _num(hr_max),
             "no_hr": analytics.stress_coverage(),
+            "decoupling_limit": analytics._DECOUPLING_LIMIT_PCT,
+            "warmup_min": analytics._WARMUP_SEC // 60,
         },
         "meta": {
             "activities": int(meta_row[0]),
@@ -249,6 +267,7 @@ h1 { margin: 0 0 8px; font-size: 2rem; font-weight: 650; letter-spacing: -.02em;
 .legend-item.off { opacity: .4; text-decoration: line-through; }
 .svg-wrap { position: relative; overflow-x: auto; }
 svg { width: 100%; height: auto; display: block; overflow: visible; }
+svg.glyph { width: 12px; height: 12px; flex: none; }
 .grid { stroke: var(--grid); stroke-width: 1; }
 .axis { stroke: var(--axis); stroke-width: 1; }
 .crosshair { stroke: var(--axis); stroke-width: 1; stroke-dasharray: 3 3; }
