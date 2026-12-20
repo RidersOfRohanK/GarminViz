@@ -633,7 +633,7 @@ _HEAD = f"  {'Date':<12} {'Daily':>9} {'7 day':>9} {'28 day':>9} {'90 day':>9}"
 def _rows(df: pd.DataFrame, tail: int) -> None:
     for _, r in df.tail(tail).iterrows():
         print(
-            f"  {str(r['date']):<12}"
+            f"  {str(r['date'])[:10]:<12}"
             f"  {r['daily']:>8.2f}"
             f"  {r['rolling_7d']:>8.2f}"
             f"  {r['rolling_28d']:>8.2f}"
@@ -659,7 +659,11 @@ def print_rolling_load(
     print("  " + "─" * 52)
     _rows(df, tail)
 
-    span = f"{df['date'].min()} → {df['date'].max()}" if not df.empty else "no data"
+    span = (
+        f"{str(df['date'].min())[:10]} → {str(df['date'].max())[:10]}"
+        if not df.empty
+        else "no data"
+    )
     print(f"\n  Showing last {min(tail, len(df))} of {len(df):,} days  ({span})")
     print(f"  Distances in {unit}, bucketed by local calendar day.\n")
 
