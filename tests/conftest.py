@@ -227,7 +227,7 @@ _point_paths_at(_BASELINE_ROOT)
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def garmin_lane():
     """The Garmin lane's `decode` and `transform` modules."""
     import decode
@@ -236,7 +236,7 @@ def garmin_lane():
     return decode, transform
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def unified_lane():
     """The unified lane's modules, with paths already redirected."""
     return db, links, sport_map, paths

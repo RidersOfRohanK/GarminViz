@@ -289,25 +289,15 @@ class TestSportCanonicalisation:
             db.register_all(con)
         con.close()
 
-    @pytest.mark.xfail(
-        reason=(
-            "KNOWN DEFECT. sport_canonical is "
-            "COALESCE(garmin_case(g.sport), strava_case(s.sport_type)) at "
-            "unified/db.py:195, and _assert_sports_mapped at unified/db.py:527 "
-            "only looks for a NULL result. So an unmapped GARMIN sport on a "
-            "LINKED activity is masked by Strava's mapping: the row gets "
-            "sport_canonical='running' from sport_type='Run' and nothing "
-            "raises, while garmin_sport stays 'paragliding'. A new sport from "
-            "a future device therefore goes unnoticed for every activity that "
-            "is also on Strava, then raises confusingly on the first "
-            "Garmin-only one. Fix belongs on another branch: assert per-source "
-            "mapping coverage rather than just the coalesced result."
-        ),
-        strict=True,
-    )
-    def test_unmapped_garmin_sport_should_raise_even_when_strava_maps(
+    def test_unmapped_garmin_sport_raises_even_when_strava_maps(
         self, raw_dataset, unified_lane
     ):
+        """
+        Garmin is the authority wherever its row exists, so an unmapped Garmin
+        sport on a *linked* activity must not be masked by Strava's mapping.
+        This was a COALESCE over the two mappings, under which the row silently
+        became 'running' from sport_type='Run' and nothing raised.
+        """
         db, _, sport_map, _ = unified_lane
         con, _ = raw_dataset(
             strava_activities=[strava_activity(1, T, sport_type="Run")],
@@ -316,22 +306,6 @@ class TestSportCanonicalisation:
         with pytest.raises(sport_map.UnmappedSportError, match="paragliding"):
             db.register_all(con)
         con.close()
-
-    def test_the_masking_is_observable_in_the_view(self, use_dataset):
-        """
-        Companion to the xfail above: this records what actually happens today,
-        so the behaviour is visible rather than merely known-broken. Once the
-        defect is fixed this test should be deleted along with the xfail.
-        """
-        con, _ = use_dataset(
-            strava_activities=[strava_activity(1, T, sport_type="Run")],
-            garmin_activities=[garmin_activity("g1", T, sport="paragliding")],
-        )
-        row = con.execute(
-            "SELECT garmin_sport, strava_sport_type, sport_canonical "
-            "FROM activities_unified"
-        ).fetchone()
-        assert row == ("paragliding", "Run", "running")
 
     def test_unmapped_strava_sport_raises_at_registration(
         self, raw_dataset, unified_lane

@@ -126,6 +126,37 @@ def register_sources(con) -> None:
     """)
 
 
+def _assert_link_overrides_resolve(con) -> None:
+    """
+    A `link` override must name an activity that exists on both sides.
+
+    `manual` LEFT JOINs the sources, so a mistyped id would otherwise produce a
+    'both' row with no data behind one half. Downstream that surfaces as a NULL
+    sport and an UnmappedSportError pointing at the sport map, which is the
+    wrong place to look. Fail here, naming the override, instead.
+    """
+    bad = con.execute("""
+        SELECT o.strava_id, o.garmin_activity_id,
+               s.id IS NULL AS strava_missing,
+               g.garmin_activity_id IS NULL AS garmin_missing
+        FROM   overrides o
+        LEFT JOIN src_strava s ON s.id = o.strava_id
+        LEFT JOIN src_garmin g ON g.garmin_activity_id = o.garmin_activity_id
+        WHERE  o.action = 'link'
+          AND  (s.id IS NULL OR g.garmin_activity_id IS NULL)
+    """).fetchall()
+    if bad:
+        detail = "; ".join(
+            f"strava_id={sid}{' (not found)' if s_miss else ''}, "
+            f"garmin_activity_id={gid}{' (not found)' if g_miss else ''}"
+            for sid, gid, s_miss, g_miss in bad
+        )
+        raise ValueError(
+            f"{OVERRIDES_PATH.name}: {len(bad)} `link` override(s) name an "
+            f"activity that is not in the lanes: {detail}"
+        )
+
+
 def build_links(con) -> None:
     """
     Create the `activity_links` table: one row per unified activity.
@@ -152,6 +183,7 @@ def build_links(con) -> None:
             "INSERT INTO overrides VALUES (?, ?, ?, ?)",
             [o["action"], o["strava_id"], o["garmin_activity_id"], o["note"]],
         )
+    _assert_link_overrides_resolve(con)
 
     con.execute("""
         CREATE OR REPLACE TABLE activity_links AS

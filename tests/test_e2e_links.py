@@ -332,17 +332,11 @@ class TestOverrides:
         assert s["both"] == 1
         assert s["total"] == 1
 
-    def test_redundant_link_override_double_counts(self, use_dataset, unified_lane):
+    def test_redundant_link_override_is_a_no_op(self, use_dataset, unified_lane):
         """
-        KNOWN DEFECT, pinned rather than fixed (fixing belongs on another
-        branch). A `link` override naming a pair the timestamp join already
-        matched is emitted twice — once by the `auto` CTE and once by `manual`
-        — so the pair appears as two 'both' rows and trips
-        `no_garmin_claimed_twice`.
-
-        A redundant override is user error, but the failure mode is confusing:
-        the invariants break rather than the override being treated as a no-op.
-        See unified/links.py:182 (the `matched` UNION ALL).
+        A `link` override naming a pair the timestamp join already matched is
+        redundant, not wrong. It used to be emitted twice — once by `auto` and
+        once by `manual` — and trip four invariants at once.
         """
         _, links, _, _ = unified_lane
         con, _ = use_dataset(
@@ -353,10 +347,31 @@ class TestOverrides:
                 "link,1,g1,redundant - already matches on time\n"
             ),
         )
-        n = con.execute(
-            "SELECT COUNT(*) FROM activity_links WHERE source='both'"
-        ).fetchone()[0]
-        assert n == 2, "documents the double-emit; becomes 1 once deduped"
-        assert "no_garmin_claimed_twice" in failing_checks(
-            links.check_invariants(con, strict=False)
+        rows = con.execute("SELECT source, link_method FROM activity_links").fetchall()
+        assert rows == [("both", "exact_time")]
+        assert_invariants_hold(con, links)
+
+    @pytest.mark.parametrize(
+        "row, missing",
+        [
+            ("link,1,g_typo,mistyped garmin id", "garmin_activity_id=g_typo"),
+            ("link,999,g1,mistyped strava id", "strava_id=999"),
+        ],
+    )
+    def test_link_override_to_a_missing_activity_raises(
+        self, raw_dataset, unified_lane, row, missing
+    ):
+        """
+        `manual` LEFT JOINs the sources, so a mistyped id would build a 'both'
+        row with nothing behind one half — and then fail far away, as an
+        UnmappedSportError blaming the sport map. Name the override instead.
+        """
+        db, _, _, _ = unified_lane
+        con, _ = raw_dataset(
+            strava_activities=[strava_activity(1, T)],
+            garmin_activities=[garmin_activity("g1", T + 3600)],
+            overrides_csv=f"action,strava_id,garmin_activity_id,note\n{row}\n",
         )
+        with pytest.raises(ValueError, match=rf"{missing} \(not found\)"):
+            db.register_all(con)
+        con.close()
