@@ -3,9 +3,10 @@ Tests for the weather lane and the unified weather views.
 
 Weather is keyed by (grid cell, UTC hour), never by activity, so the risky
 parts are all in the matching: the grid index has to agree between Python (which
-names the raw files) and SQL (which joins activities to them), days have to be
-computed in UTC whatever the session timezone, and interpolation has to treat
-wind direction and precipitation differently from temperature.
+names the raw files) and SQL (which joins samples to them), samples have to land
+every 15 minutes along the track, days have to be computed in UTC whatever the
+session timezone, and interpolation and aggregation have to treat wind direction
+and precipitation differently from temperature.
 
 No test makes a network call. The Open-Meteo client is driven by a fake session.
 """
@@ -17,7 +18,7 @@ from datetime import date, datetime, timedelta
 import duckdb
 import pyarrow.parquet as pq
 import pytest
-from conftest import _row, db, garmin_activity, schemas
+from conftest import _row, db, garmin_activity, garmin_record, schemas
 
 import fetch
 import open_meteo
@@ -27,14 +28,24 @@ import wx_transform
 # 2024-03-10 12:00:00 UTC
 NOON = 1_710_072_000
 DAY = date(2024, 3, 10)
-LAT, LON = 41.88, -87.63  # cell (838, -1753)
+LAT, LON = 41.88, -87.63
 CELL = (wx_archive.cell_index(LAT), wx_archive.cell_index(LON))
+STEP = 0.01  # ~1 km of latitude per track point, so each point is its own cell
 
 
 def outdoor_run(gid: str, start: int, **kw) -> dict:
+    """An outdoor run with a start position but no track (the fallback path)."""
     defaults = dict(start_lat=LAT, start_lon=LON)
     defaults.update(kw)
     return garmin_activity(gid, start, **defaults)
+
+
+def track(gid: str, start: int, minutes: int, every_sec: int = 60) -> list[dict]:
+    """A GPS track heading north, one point every `every_sec`."""
+    return [
+        garmin_record(gid, start + t, lat=LAT + STEP * t / 3600, lon=LON)
+        for t in range(0, minutes * 60 + 1, every_sec)
+    ]
 
 
 def wx_hour(hour: datetime, cell=CELL, **kw) -> dict:
@@ -51,8 +62,12 @@ def wx_hour(hour: datetime, cell=CELL, **kw) -> dict:
     return _row(schemas.weather_hourly, **defaults)
 
 
+def hour(h: int, d: date = DAY) -> datetime:
+    return datetime(d.year, d.month, d.day, h)
+
+
 def payload(day: date, temp: float = 10.0, **overrides) -> dict:
-    """A complete Open-Meteo response for one UTC day."""
+    """A complete Open-Meteo response for one location and UTC day."""
     hourly = {"time": [f"{day.isoformat()}T{h:02d}:00" for h in range(24)]}
     for var in open_meteo.HOURLY_VARIABLES:
         hourly[var] = [temp if var == "temperature_2m" else 1.0] * 24
@@ -62,7 +77,11 @@ def payload(day: date, temp: float = 10.0, **overrides) -> dict:
 
 
 class FakeSession:
-    """Stands in for requests: returns canned JSON per requested day."""
+    """
+    Stands in for requests. Answers like the real API: an object for one
+    location, a list for several. `responses` maps a day to the payload every
+    location gets that day.
+    """
 
     def __init__(self, responses: dict[str, dict] | None = None, status: int = 200):
         self.responses = responses or {}
@@ -71,9 +90,10 @@ class FakeSession:
 
     def get(self, url, params=None, timeout=None):
         self.calls.append(params)
-        body = self.responses.get(params["start_date"]) or payload(
-            date.fromisoformat(params["start_date"])
-        )
+        day = params["start_date"]
+        one = self.responses.get(day) or payload(date.fromisoformat(day))
+        n = len(params["latitude"].split(","))
+        body = one if n == 1 else [one] * n
         status = self.status
 
         class R:
@@ -103,7 +123,7 @@ def wx_dirs(tmp_path, monkeypatch):
 
 class TestGrid:
     @pytest.mark.parametrize(
-        "x", [0.0, 0.025, -0.025, 0.075, -0.075, 41.875, -87.625, 89.99, -179.975]
+        "x", [0.0, 0.0005, -0.0005, 0.0015, -0.0015, 41.8805, -87.6305, -179.9995]
     )
     def test_python_and_sql_agree(self, x):
         """Including exact halves, where round() and floor(x+.5) would differ."""
@@ -113,51 +133,59 @@ class TestGrid:
         assert sql == wx_archive.cell_index(x)
 
     def test_centre_is_within_half_a_cell(self):
-        for x in (41.88, -87.63, 0.01, -0.01):
+        for x in (41.8812, -87.6349, 0.0001, -0.0001):
             centre = wx_archive.cell_centre(wx_archive.cell_index(x))
             assert abs(centre - x) <= schemas.weather_grid_deg / 2 + 1e-9
 
     def test_centre_has_no_float_noise(self):
-        assert wx_archive.cell_centre(3) == 0.15
+        assert wx_archive.cell_centre(3) == 0.003
 
 
-# ── weather_needed ────────────────────────────────────────────────────────────
+# ── weather_samples ───────────────────────────────────────────────────────────
 
 
-class TestWeatherNeeded:
-    def needed(self, con):
+class TestSamples:
+    def samples(self, con):
         return con.execute(
-            "SELECT cell_lat, cell_lon, day FROM weather_needed ORDER BY day"
+            "SELECT t_offset_sec, lat, cell_lat, cell_lon FROM weather_samples "
+            "ORDER BY t_offset_sec"
         ).fetchall()
 
-    def test_one_day_for_a_midday_run(self, use_dataset):
-        con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
-        assert self.needed(con) == [(*CELL, DAY)]
-
-    def test_crossing_utc_midnight_needs_both_days(self, use_dataset):
-        late = NOON + 11 * 3600 + 30 * 60  # 23:30 UTC
-        con, _ = use_dataset(garmin_activities=[outdoor_run("g1", late)])
-        assert self.needed(con) == [(*CELL, DAY), (*CELL, DAY + timedelta(days=1))]
-
-    def test_ending_just_before_midnight_still_fetches_the_next_hour(self, use_dataset):
-        # 22:30 + 1 h ends 23:30; the hour after that is on the next day.
-        start = NOON + 10 * 3600 + 30 * 60
-        con, _ = use_dataset(garmin_activities=[outdoor_run("g1", start)])
-        assert [d for *_, d in self.needed(con)] == [DAY, DAY + timedelta(days=1)]
-
-    def test_days_are_utc_whatever_the_session_timezone(self, use_dataset):
-        con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
-        con.execute("SET TimeZone = 'Pacific/Kiritimati'")  # UTC+14
-        assert self.needed(con) == [(*CELL, DAY)]
-
-    def test_shared_cell_and_day_is_fetched_once(self, use_dataset):
+    def test_one_sample_per_15_minutes_plus_the_end(self, use_dataset):
+        # 40 minutes: buckets start at 0, 15 and 30 min, plus the 40-min end.
         con, _ = use_dataset(
-            garmin_activities=[
-                outdoor_run("g1", NOON),
-                outdoor_run("g2", NOON + 7200, start_lat=LAT + 0.01),
-            ]
+            garmin_activities=[outdoor_run("g1", NOON)],
+            garmin_records=track("g1", NOON, minutes=40),
         )
-        assert self.needed(con) == [(*CELL, DAY)]
+        assert [r[0] for r in self.samples(con)] == [0, 900, 1800, 2400]
+
+    def test_samples_take_the_track_position_not_the_start(self, use_dataset):
+        con, _ = use_dataset(
+            garmin_activities=[outdoor_run("g1", NOON)],
+            garmin_records=track("g1", NOON, minutes=30),
+        )
+        lats = [r[1] for r in self.samples(con)]
+        assert lats == pytest.approx([LAT, LAT + STEP / 4, LAT + STEP / 2])
+
+    def test_end_is_not_doubled_when_it_starts_a_bucket(self, use_dataset):
+        con, _ = use_dataset(
+            garmin_activities=[outdoor_run("g1", NOON)],
+            garmin_records=track("g1", NOON, minutes=15, every_sec=900),
+        )
+        assert [r[0] for r in self.samples(con)] == [0, 900]
+
+    def test_no_track_falls_back_to_start_at_the_midpoint(self, use_dataset):
+        con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
+        assert self.samples(con) == [(1800.0, LAT, *CELL)]
+
+    def test_records_without_gps_count_as_no_track(self, use_dataset):
+        con, _ = use_dataset(
+            garmin_activities=[outdoor_run("g1", NOON)],
+            garmin_records=[
+                garmin_record("g1", NOON + t, heart_rate=140) for t in (0, 60)
+            ],
+        )
+        assert [r[0] for r in self.samples(con)] == [1800.0]
 
     @pytest.mark.parametrize(
         "kw",
@@ -170,27 +198,66 @@ class TestWeatherNeeded:
     )
     def test_indoor_and_unlocated_activities_are_excluded(self, use_dataset, kw):
         con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON, **kw)])
-        assert self.needed(con) == []
+        assert self.samples(con) == []
 
 
-# ── activity_weather ──────────────────────────────────────────────────────────
+# ── weather_needed ────────────────────────────────────────────────────────────
 
 
-def hour(h: int, d: date = DAY) -> datetime:
-    return datetime(d.year, d.month, d.day, h)
+class TestWeatherNeeded:
+    def needed(self, con):
+        return con.execute(
+            "SELECT cell_lat, cell_lon, day FROM weather_needed ORDER BY day, cell_lat"
+        ).fetchall()
+
+    def test_one_day_for_a_midday_run(self, use_dataset):
+        con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
+        assert self.needed(con) == [(*CELL, DAY)]
+
+    def test_every_sampled_cell_is_needed(self, use_dataset):
+        con, _ = use_dataset(
+            garmin_activities=[outdoor_run("g1", NOON)],
+            garmin_records=track("g1", NOON, minutes=30),
+        )
+        assert len(self.needed(con)) == 3
+
+    def test_a_late_sample_also_needs_the_next_day(self, use_dataset):
+        """Its later interpolation hour is midnight, on the next UTC day."""
+        late = NOON + 11 * 3600 + 15 * 60  # 23:15 UTC, no track → sample 23:45
+        con, _ = use_dataset(garmin_activities=[outdoor_run("g1", late)])
+        assert self.needed(con) == [(*CELL, DAY), (*CELL, DAY + timedelta(days=1))]
+
+    def test_days_are_utc_whatever_the_session_timezone(self, use_dataset):
+        con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
+        con.execute("SET TimeZone = 'Pacific/Kiritimati'")  # UTC+14
+        assert self.needed(con) == [(*CELL, DAY)]
+
+    def test_shared_cell_and_day_is_fetched_once(self, use_dataset):
+        con, _ = use_dataset(
+            garmin_activities=[
+                outdoor_run("g1", NOON),
+                outdoor_run("g2", NOON + 3600, start_lat=LAT + 0.0001),
+            ]
+        )
+        assert self.needed(con) == [(*CELL, DAY)]
 
 
-class TestActivityWeather:
+# ── activity_weather_samples: interpolation ───────────────────────────────────
+
+
+class TestSampleInterpolation:
+    """One fallback sample at the midpoint, so the arithmetic is easy to see."""
+
     def weather(self, con, col: str):
-        return con.execute(f"SELECT {col} FROM activity_weather").fetchall()
+        return con.execute(f"SELECT {col} FROM activity_weather_samples").fetchall()
 
     def test_absent_until_the_weather_lane_has_run(self, use_dataset):
         con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
         tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
-        assert "weather_needed" in tables
-        assert "activity_weather" not in tables
+        assert {"weather_samples", "weather_needed"} <= tables
+        assert not {"activity_weather", "activity_weather_samples"} & tables
 
-    def test_temperature_is_interpolated_at_the_midpoint(self, use_dataset):
+    def test_temperature_is_interpolated_at_the_sample(self, use_dataset):
         # 12:00 + 60 min → midpoint 12:30, halfway between 10 °C and 20 °C.
         con, _ = use_dataset(
             garmin_activities=[outdoor_run("g1", NOON)],
@@ -225,11 +292,9 @@ class TestActivityWeather:
         )
         assert self.weather(con, "wind_direction_deg") == [(expected,)]
 
-    def test_precipitation_comes_from_the_hour_containing_the_midpoint(
-        self, use_dataset
-    ):
+    def test_precipitation_comes_from_the_hour_containing_the_sample(self, use_dataset):
         # Open-Meteo labels rain at the END of the hour it fell in, so rain at
-        # 12:30 is in the 13:00 row.
+        # 12:15 is in the 13:00 row.
         con, _ = use_dataset(
             garmin_activities=[outdoor_run("g1", NOON, duration_sec=1800)],
             weather_hourly=[
@@ -254,15 +319,82 @@ class TestActivityWeather:
         )
         assert self.weather(con, "activity_uid") == []
 
-    def test_one_row_per_activity(self, use_dataset):
+
+# ── activity_weather: aggregation ─────────────────────────────────────────────
+
+
+def cells_of(records: list[dict]) -> set[tuple[int, int]]:
+    return {
+        (wx_archive.cell_index(r["lat"]), wx_archive.cell_index(r["lon"]))
+        for r in records
+    }
+
+
+class TestActivityAggregate:
+    def test_one_row_per_activity_with_its_sample_count(self, use_dataset):
+        recs = track("g1", NOON, minutes=40)
         con, _ = use_dataset(
-            garmin_activities=[outdoor_run("g1", NOON), outdoor_run("g2", NOON + 3600)],
-            weather_hourly=[wx_hour(hour(h)) for h in range(11, 16)],
+            garmin_activities=[outdoor_run("g1", NOON), outdoor_run("g2", NOON + 7200)],
+            garmin_records=recs,
+            weather_hourly=[
+                wx_hour(hour(h), cell=c)
+                for c in cells_of(recs) | {CELL}
+                for h in range(11, 16)
+            ],
         )
-        assert sorted(self.weather(con, "activity_uid")) == [
-            (NOON,),
-            (NOON + 3600,),
-        ]
+        rows = con.execute(
+            "SELECT activity_uid, samples, samples_missing FROM activity_weather "
+            "ORDER BY activity_uid"
+        ).fetchall()
+        assert rows == [(NOON, 4, 0), (NOON + 7200, 1, 0)]
+
+    def test_temperature_mean_and_range_across_samples(self, use_dataset):
+        # Samples at 12:00, 12:15, 12:30 against 10 → 20 °C: 10, 12.5, 15.
+        recs = track("g1", NOON, minutes=30)
+        con, _ = use_dataset(
+            garmin_activities=[outdoor_run("g1", NOON)],
+            garmin_records=recs,
+            weather_hourly=[
+                wx_hour(hour(h), cell=c, temperature_c=t)
+                for c in cells_of(recs)
+                for h, t in ((12, 10.0), (13, 20.0))
+            ],
+        )
+        row = con.execute(
+            "SELECT temperature_c, temperature_min_c, temperature_max_c "
+            "FROM activity_weather"
+        ).fetchone()
+        assert row == pytest.approx((12.5, 10.0, 15.0))
+
+    def test_wind_direction_is_a_vector_mean(self, use_dataset):
+        """350° and 10° average to 0°, not 180°."""
+        recs = track("g1", NOON, minutes=15, every_sec=900)  # samples 12:00, 12:15
+        c0, c1 = sorted(cells_of(recs))
+        con, _ = use_dataset(
+            garmin_activities=[outdoor_run("g1", NOON)],
+            garmin_records=recs,
+            weather_hourly=[
+                wx_hour(hour(h), cell=c, wind_direction_deg=d)
+                for c, d in ((c0, 350.0), (c1, 10.0))
+                for h in (12, 13)
+            ],
+        )
+        (deg,) = con.execute(
+            "SELECT wind_direction_deg FROM activity_weather"
+        ).fetchone()
+        assert min(deg, 360 - deg) == pytest.approx(0.0, abs=1e-6)
+
+    def test_partial_coverage_is_reported_not_hidden(self, use_dataset):
+        recs = track("g1", NOON, minutes=30)
+        first = min(cells_of(recs))
+        con, _ = use_dataset(
+            garmin_activities=[outdoor_run("g1", NOON)],
+            garmin_records=recs,
+            weather_hourly=[wx_hour(hour(h), cell=first) for h in (12, 13)],
+        )
+        assert con.execute(
+            "SELECT samples, samples_missing FROM activity_weather"
+        ).fetchone() == (3, 2)
 
 
 # ── The Open-Meteo client ─────────────────────────────────────────────────────
@@ -287,10 +419,20 @@ class TestOpenMeteo:
 
     def test_rate_limit_raises(self):
         with pytest.raises(open_meteo.RateLimitedError):
-            open_meteo.fetch_day(LAT, LON, DAY, session=FakeSession(status=429))
+            open_meteo.fetch_day([(LAT, LON)], DAY, session=FakeSession(status=429))
+
+    def test_single_location_comes_back_as_a_list(self):
+        out = open_meteo.fetch_day([(LAT, LON)], DAY, session=FakeSession())
+        assert isinstance(out, list) and len(out) == 1
+
+    def test_several_locations_go_in_one_request(self):
+        session = FakeSession()
+        out = open_meteo.fetch_day([(LAT, LON), (LAT + 1, LON)], DAY, session=session)
+        assert len(out) == 2 and len(session.calls) == 1
+        assert session.calls[0]["latitude"] == f"{LAT:.6f},{LAT + 1:.6f}"
 
     def test_requests_ask_for_utc_and_si_units(self):
-        params = open_meteo.request_params(LAT, LON, DAY)
+        params = open_meteo.request_params([(LAT, LON)], DAY)
         assert params["timezone"] == "GMT"
         assert params["wind_speed_unit"] == "ms"
         assert params["start_date"] == params["end_date"] == "2024-03-10"
@@ -306,45 +448,66 @@ class TestArchive:
             wx_archive.write_raw(*CELL, DAY, {"x": 2})
 
     def test_archived_cell_days_round_trips_negative_cells(self, wx_dirs):
-        wx_archive.write_raw(-5, -1753, DAY, {})
-        assert wx_archive.archived_cell_days() == {(-5, -1753, DAY)}
+        wx_archive.write_raw(-5, -87630, DAY, {})
+        assert wx_archive.archived_cell_days() == {(-5, -87630, DAY)}
 
 
 # ── Fetch, end to end ─────────────────────────────────────────────────────────
 
 
+class TestBatches:
+    def test_one_request_per_day(self):
+        todo = [(1, 1, DAY), (2, 2, DAY), (1, 1, DAY + timedelta(days=1))]
+        assert fetch.batches(todo) == [
+            (DAY, [(1, 1), (2, 2)]),
+            (DAY + timedelta(days=1), [(1, 1)]),
+        ]
+
+    def test_a_busy_day_splits_at_the_location_cap(self):
+        n = open_meteo.MAX_LOCATIONS + 1
+        plan = fetch.batches([(i, 0, DAY) for i in range(n)])
+        assert [len(cells) for _, cells in plan] == [n - 1, 1]
+
+
 class TestFetchRun:
     def test_fetches_archives_and_feeds_the_view(self, use_dataset, wx_dirs):
-        con, ds = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
+        recs = track("g1", NOON, minutes=30)
+        con, ds = use_dataset(
+            garmin_activities=[outdoor_run("g1", NOON)], garmin_records=recs
+        )
         session = FakeSession({DAY.isoformat(): payload(DAY, temp=18.0)})
+        sampled = sorted(
+            wx_archive.cell_centre(r[0])
+            for r in con.execute("SELECT cell_lat FROM weather_samples").fetchall()
+        )
 
         stats = fetch.run(con, session=session)
         assert stats == {
-            "pending": 1,
-            "fetched": 1,
+            "pending": 3,
+            "requests": 1,
+            "fetched": 3,
             "incomplete": 0,
             "rate_limited": False,
         }
         assert fetch.pending(con) == []
 
-        # The request carried the cell centre, never the activity's coordinates.
-        sent = session.calls[0]
-        assert (float(sent["latitude"]), float(sent["longitude"])) == (
-            wx_archive.cell_centre(CELL[0]),
-            wx_archive.cell_centre(CELL[1]),
-        )
-        assert float(sent["latitude"]) != LAT
+        # One request, carrying each cell's centre.
+        (sent,) = session.calls
+        sent_lats = [float(x) for x in sent["latitude"].split(",")]
+        assert sent_lats == sampled
 
         # Rebuild into the path the unified lane reads, then re-register.
         wx_archive.HOURLY_PARQUET = ds.root / "weather" / "parquet" / "hourly.parquet"
-        assert wx_transform.rebuild() == 24
+        assert wx_transform.rebuild() == 3 * 24
         assert pq.read_schema(wx_archive.HOURLY_PARQUET).equals(schemas.weather_hourly)
         db.register_all(con)
-        assert con.execute("SELECT temperature_c FROM activity_weather").fetchall() == [
-            (pytest.approx(18.0),)
-        ]
+        row = con.execute(
+            "SELECT samples, samples_missing, temperature_c, elevation_m "
+            "FROM activity_weather"
+        ).fetchone()
+        assert row == (3, 0, pytest.approx(18.0), pytest.approx(180.0))
 
-    def test_incomplete_days_are_not_archived(self, use_dataset, wx_dirs):
+    def test_incomplete_locations_are_not_archived(self, use_dataset, wx_dirs):
         con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
         gap = payload(DAY, temperature_2m=[None] * 24)
         stats = fetch.run(con, session=FakeSession({DAY.isoformat(): gap}))
@@ -360,5 +523,6 @@ class TestFetchRun:
     def test_dry_run_makes_no_requests(self, use_dataset, wx_dirs):
         con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
         session = FakeSession()
-        assert fetch.run(con, dry_run=True, session=session)["pending"] == 1
+        stats = fetch.run(con, dry_run=True, session=session)
+        assert (stats["pending"], stats["requests"]) == (1, 1)
         assert session.calls == []

@@ -6,17 +6,27 @@ import pyarrow as pa
 # cell * GRID_DEG. Integers rather than rounded floats so the join from an
 # activity to its cell is exact equality.
 #
-# 0.05° is ~5.5 km north-south. That is finer than the ~9 km grid of the
-# weather models behind Open-Meteo's archive, so snapping loses no accuracy —
-# and it means the request only ever carries the cell centre, never the actual
-# start point of a run. It also makes repeat locations share a cell: 684 outdoor
-# activities collapse to 52 cells and ~650 cell-days.
+# 0.001° is ~110 m. Not for the weather itself: the models behind Open-Meteo's
+# archive run on a ~9 km grid (coarser before 2017), so wind, humidity and
+# cloud are identical anywhere inside one model square. It is for TEMPERATURE,
+# which Open-Meteo downscales to the ground height at the requested point using
+# a 90 m terrain model. Two points 4 km apart in the same model square came back
+# with identical wind and temperatures 0.1 °C apart, from 227 m vs 237 m ground.
+# On trails the height differences are larger, so the cell has to be near the
+# DEM's own resolution for that correction to land on the right terrain.
+#
+# That terrain height is used rather than sending the watch's altitude: the
+# barometric altimeter drifts (~49 m of phantom climb on a treadmill), and
+# Strava-only activities have no altitude to send.
+#
+# Repeat locations still share cells: 2,170 track samples across 684 outdoor
+# activities need 1,898 cell-days.
 #
 # Both the weather lane (Python) and the unified views (SQL) compute the index,
 # so it is defined once here and both use floor(x + 0.5), never round(): Python's
 # round() is banker's rounding and DuckDB's is half-away-from-zero, which would
 # disagree on exact halves.
-GRID_DEG = 0.05
+GRID_DEG = 0.001
 
 # ── hourly.parquet ─────────────────────────────────────────────────────────────
 # One row per (cell, UTC hour). A faithful flattening of the archived Open-Meteo
@@ -44,10 +54,12 @@ hourly = pa.schema(
         pa.field("wind_direction_deg", pa.float32()),  # direction wind blows FROM
         pa.field("wind_gusts_ms", pa.float32()),
         pa.field("weather_code", pa.int16()),  # WMO code
-        # Where the model actually evaluated, as reported by the API. Differs
-        # from the cell centre by up to half a model grid square.
+        # The model grid point the API evaluated, as it reports it. Differs from
+        # the cell centre by up to half a model grid square (~4.5 km).
         pa.field("grid_lat", pa.float32()),
         pa.field("grid_lon", pa.float32()),
-        pa.field("grid_elevation_m", pa.float32()),
+        # Ground height at the cell centre from the API's 90 m terrain model:
+        # the height temperature was downscaled to. Not the model point's.
+        pa.field("elevation_m", pa.float32()),
     ]
 )

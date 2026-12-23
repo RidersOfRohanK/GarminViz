@@ -5,13 +5,14 @@
 #
 #   python weather/fetch.py               fetch missing cell-days, rebuild Parquet
 #   python weather/fetch.py --dry-run     show what would be fetched; no requests
-#   python weather/fetch.py --limit 20    fetch at most 20 cell-days
+#   python weather/fetch.py --limit 20    make at most 20 requests
 #   python weather/fetch.py --rebuild     rebuild Parquet from the raw archive only
 #
 # What to fetch comes from the unified view `weather_needed`: one (cell, UTC
-# day) per day an outdoor activity touches. So this lane sits downstream of
-# unified/ — it needs both activity lanes' coordinates — and re-running it
-# after a Strava sync or Garmin export picks up exactly the new days.
+# day) for every place and day the 15-minute track samples touch. So this lane
+# sits downstream of unified/ — it needs both activity lanes' tracks — and
+# re-running it after a Strava sync or Garmin export picks up exactly the new
+# days. Each request covers one UTC day and every cell needed on it.
 #
 # Days too recent for the reanalysis come back with null hours. They are
 # skipped, not archived, and picked up on a later run.
@@ -21,6 +22,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from collections import defaultdict
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -44,53 +46,90 @@ def pending(con) -> list[tuple[int, int, date]]:
     return [n for n in needed if n not in have]
 
 
-def fetch_one(cell_lat: int, cell_lon: int, day: date, session=None) -> bool:
-    """Fetch and archive one cell-day. False when the day is not complete yet."""
-    lat, lon = wx_archive.cell_centre(cell_lat), wx_archive.cell_centre(cell_lon)
-    payload = open_meteo.fetch_day(lat, lon, day, session=session)
-    if not open_meteo.is_complete(payload):
-        return False
-    wx_archive.write_raw(
-        cell_lat,
-        cell_lon,
-        day,
-        {
-            "request": {
-                "url": open_meteo.ARCHIVE_URL,
-                "cell_lat": cell_lat,
-                "cell_lon": cell_lon,
-                "params": open_meteo.request_params(lat, lon, day),
+def batches(
+    todo: list[tuple[int, int, date]],
+) -> list[tuple[date, list[tuple[int, int]]]]:
+    """Group pending cell-days into one request per day, split at MAX_LOCATIONS."""
+    by_day: dict[date, list[tuple[int, int]]] = defaultdict(list)
+    for cl, cn, day in todo:
+        by_day[day].append((cl, cn))
+    out = []
+    for day in sorted(by_day):
+        cells = by_day[day]
+        for i in range(0, len(cells), open_meteo.MAX_LOCATIONS):
+            out.append((day, cells[i : i + open_meteo.MAX_LOCATIONS]))
+    return out
+
+
+def fetch_batch(
+    day: date, cells: list[tuple[int, int]], session=None
+) -> tuple[int, int]:
+    """
+    Fetch one day for several cells and archive each complete one in its own
+    raw file. Returns (archived, incomplete).
+    """
+    points = [(wx_archive.cell_centre(a), wx_archive.cell_centre(b)) for a, b in cells]
+    payloads = open_meteo.fetch_day(points, day, session=session)
+    params = open_meteo.request_params(points, day)
+    fetched_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    archived = incomplete = 0
+    for i, ((cl, cn), payload) in enumerate(zip(cells, payloads)):
+        if not open_meteo.is_complete(payload):
+            incomplete += 1
+            continue
+        wx_archive.write_raw(
+            cl,
+            cn,
+            day,
+            {
+                # The request as actually sent, and which of its locations
+                # this file holds.
+                "request": {
+                    "url": open_meteo.ARCHIVE_URL,
+                    "cell_lat": cl,
+                    "cell_lon": cn,
+                    "location_index": i,
+                    "params": params,
+                },
+                "fetched_at": fetched_at,
+                "response": payload,
             },
-            "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "response": payload,
-        },
-    )
-    return True
+        )
+        archived += 1
+    return archived, incomplete
 
 
 def run(con, limit: int | None = None, dry_run: bool = False, session=None) -> dict:
     todo = pending(con)
-    stats = {"pending": len(todo), "fetched": 0, "incomplete": 0, "rate_limited": False}
+    plan = batches(todo)
+    stats = {
+        "pending": len(todo),
+        "requests": len(plan),
+        "fetched": 0,
+        "incomplete": 0,
+        "rate_limited": False,
+    }
     if dry_run:
         return stats
 
-    for i, (cl, cn, day) in enumerate(todo[:limit] if limit else todo):
+    for i, (day, cells) in enumerate(plan[:limit] if limit else plan):
         if i:
             time.sleep(SLEEP_SEC)
         try:
-            ok = fetch_one(cl, cn, day, session=session)
+            archived, incomplete = fetch_batch(day, cells, session=session)
         except open_meteo.RateLimitedError:
             # Everything fetched so far is archived; the next run resumes.
             stats["rate_limited"] = True
             break
-        stats["fetched" if ok else "incomplete"] += 1
+        stats["fetched"] += archived
+        stats["incomplete"] += incomplete
     return stats
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-run", action="store_true", help="count only; no requests")
-    ap.add_argument("--limit", type=int, help="fetch at most N cell-days")
+    ap.add_argument("--limit", type=int, help="make at most N requests")
     ap.add_argument(
         "--rebuild", action="store_true", help="rebuild Parquet from raw only"
     )
@@ -105,6 +144,7 @@ def main() -> int:
         cells = len({(c, n) for c, n, _ in pending(db.conn)}) if args.dry_run else None
         print("── Weather fetch ──")
         print(f"  pending cell-days : {stats['pending']:,}")
+        print(f"  requests          : {stats['requests']:,} (one per UTC day)")
         if args.dry_run:
             print(f"  distinct cells    : {cells:,}")
             print("  dry run — nothing requested")

@@ -10,8 +10,10 @@
 # (Meteostat) are patchy away from airports; keyed services (Visual Crossing)
 # cap the free tier at 1,000 records/day.
 #
-# Limits on the free tier: 600 calls/minute, 5,000/hour, 10,000/day. A full
-# backfill is ~650 calls, so a short sleep between calls is plenty.
+# Limits on the free tier: 600 calls/minute, 5,000/hour, 10,000/day, where a
+# multi-location request counts once per location. Requests are batched per UTC
+# day — every location needed that day in one HTTP call — so a full backfill is
+# ~586 requests weighing ~1,900 calls, comfortably inside one day's allowance.
 #
 # The archive lags real time by a few days, so recent hours come back as null.
 # `is_complete` is the guard that keeps those days out of the write-once archive.
@@ -47,10 +49,15 @@ class RateLimitedError(RuntimeError):
     """HTTP 429. Stop the run; the archive keeps everything fetched so far."""
 
 
-def request_params(lat: float, lon: float, day: date) -> dict:
+# Locations per request. Keeps the URL short; a day rarely needs more than ~10.
+MAX_LOCATIONS = 50
+
+
+def request_params(points: list[tuple[float, float]], day: date) -> dict:
+    """Params for one UTC day at one or more (lat, lon) points."""
     return {
-        "latitude": f"{lat:.6f}",
-        "longitude": f"{lon:.6f}",
+        "latitude": ",".join(f"{lat:.6f}" for lat, _ in points),
+        "longitude": ",".join(f"{lon:.6f}" for _, lon in points),
         "start_date": day.isoformat(),
         "end_date": day.isoformat(),
         "hourly": ",".join(HOURLY_VARIABLES),
@@ -62,14 +69,25 @@ def request_params(lat: float, lon: float, day: date) -> dict:
     }
 
 
-def fetch_day(lat: float, lon: float, day: date, session=None) -> dict:
-    """One UTC day of hourly weather at a point. Returns the JSON as-is."""
+def fetch_day(points: list[tuple[float, float]], day: date, session=None) -> list[dict]:
+    """
+    One UTC day of hourly weather at each point, in the order given.
+
+    The API answers a single location with an object and several with a list;
+    this always returns a list, one response per point.
+    """
+    if not 0 < len(points) <= MAX_LOCATIONS:
+        raise ValueError(f"need 1–{MAX_LOCATIONS} points, got {len(points)}")
     get = (session or requests).get
-    r = get(ARCHIVE_URL, params=request_params(lat, lon, day), timeout=30)
+    r = get(ARCHIVE_URL, params=request_params(points, day), timeout=60)
     if r.status_code == 429:
         raise RateLimitedError("Open-Meteo rate limit hit (HTTP 429)")
     r.raise_for_status()
-    return r.json()
+    body = r.json()
+    out = body if isinstance(body, list) else [body]
+    if len(out) != len(points):
+        raise RuntimeError(f"asked for {len(points)} locations, got {len(out)}")
+    return out
 
 
 def is_complete(payload: dict) -> bool:

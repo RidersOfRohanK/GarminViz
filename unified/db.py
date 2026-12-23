@@ -21,10 +21,12 @@
 #     streams_unified           one row per instant, whichever lane it came from
 #     sport_summary_unified     per-sport rollup across both lanes
 #
-#   Weather (the last two only once weather/fetch.py has run):
-#     weather_needed            the (cell, UTC day) pairs outdoor activities need
+#   Weather (the last three only once weather/fetch.py has run):
+#     weather_samples           a point every 15 min along each outdoor track
+#     weather_needed            the (cell, UTC day) pairs those samples need
 #     weather_hourly            the weather lane's hourly Parquet, unchanged
-#     activity_weather          weather at each outdoor activity's midpoint
+#     activity_weather_samples  weather at each sample
+#     activity_weather          one row per outdoor activity, over its samples
 #
 # Usage
 # -----
@@ -562,6 +564,14 @@ def _cell(col: str) -> str:
     return f"CAST(floor({col} / {GRID_DEG} + 0.5) AS INTEGER)"
 
 
+# One weather sample per 15 minutes of track. The weather is hourly and its
+# model grid is ~9 km, and a runner covers ~3 km in 15 minutes, so 5-minute
+# samples would triple the requests for values that differ only by
+# interpolation. Per-second detail that does matter — heading against the wind
+# — comes from the track itself at analysis time, joined to these samples.
+SAMPLE_INTERVAL_SEC = 900
+
+
 def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
     """
     Weather is keyed by grid cell and UTC hour, never by activity, so these
@@ -569,29 +579,87 @@ def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
     tz-aware and DuckDB would otherwise cast it to a date or hour in the
     session timezone — the same gotcha as the cross-source join.
 
-    `weather_needed` is always registered; it is what weather/fetch.py reads to
-    decide what to request. The day range runs one hour past the activity's
-    end, so the hour after the midpoint is always on disk for interpolation.
+    weather_samples           where and when each outdoor activity is sampled
+    weather_needed            the (cell, UTC day) pairs those samples need
+    activity_weather_samples  weather at each sample (needs the weather lane)
+    activity_weather          one row per activity, aggregated over samples
+
+    The first two are always registered; weather_needed is what
+    weather/fetch.py reads to decide what to request.
     """
     outdoor = _outdoor_predicate()
+    present = sources_present()
+    has_streams = present["garmin_records"] or present["strava_streams"]
+
+    # Samples: the first GPS point in each 15-minute bucket of the track, plus
+    # the last GPS point, so the end of a run is covered however it divides.
+    # An outdoor activity with no GPS track at all (none today, but a Garmin
+    # session can carry a start position without records) gets one sample at
+    # its start location and midpoint time.
+    track = (
+        f"""
+        pts AS (
+            SELECT su.activity_uid, su.t_offset_sec::DOUBLE AS t_off, su.lat, su.lon
+            FROM streams_unified su
+            SEMI JOIN act ON act.activity_uid = su.activity_uid
+            WHERE su.lat IS NOT NULL AND su.lon IS NOT NULL
+        ),
+        track AS (
+            SELECT activity_uid, min(t_off) AS t_off,
+                   arg_min(lat, t_off) AS lat, arg_min(lon, t_off) AS lon
+            FROM pts
+            GROUP BY activity_uid, floor(t_off / {SAMPLE_INTERVAL_SEC})
+            UNION
+            SELECT activity_uid, max(t_off),
+                   arg_max(lat, t_off), arg_max(lon, t_off)
+            FROM pts
+            GROUP BY activity_uid
+        ),"""
+        if has_streams
+        else """
+        track AS (
+            SELECT NULL::BIGINT AS activity_uid, NULL::DOUBLE AS t_off,
+                   NULL::DOUBLE AS lat, NULL::DOUBLE AS lon
+            WHERE false
+        ),"""
+    )
     c.execute(f"""
-        CREATE OR REPLACE VIEW weather_needed AS
-        WITH a AS (
-            SELECT
-                {_cell("start_lat")} AS cell_lat,
-                {_cell("start_lon")} AS cell_lon,
-                start_utc AT TIME ZONE 'UTC' AS t0,
-                (start_utc AT TIME ZONE 'UTC')
-                    + to_seconds(COALESCE(elapsed_sec, 0)) AS t1
+        CREATE OR REPLACE VIEW weather_samples AS
+        WITH act AS (
+            SELECT activity_uid, start_utc AT TIME ZONE 'UTC' AS t0,
+                   elapsed_sec, start_lat, start_lon
             FROM activities_unified
             WHERE {outdoor}
+        ),
+        {track}
+        s AS (
+            SELECT activity_uid, t_off, lat, lon FROM track
+            UNION ALL
+            SELECT activity_uid, COALESCE(elapsed_sec, 0) / 2.0, start_lat, start_lon
+            FROM act
+            WHERE activity_uid NOT IN (SELECT activity_uid FROM track)
         )
-        SELECT DISTINCT cell_lat, cell_lon, CAST(d AS DATE) AS day
-        FROM a, UNNEST(generate_series(
-            CAST(CAST(t0 AS DATE) AS TIMESTAMP),
-            CAST(CAST(t1 + INTERVAL 1 HOUR AS DATE) AS TIMESTAMP),
-            INTERVAL 1 DAY
-        )) AS u(d)
+        SELECT
+            s.activity_uid,
+            s.t_off AS t_offset_sec,
+            act.t0 + to_seconds(s.t_off) AS ts_utc,
+            s.lat,
+            s.lon,
+            {_cell("s.lat")} AS cell_lat,
+            {_cell("s.lon")} AS cell_lon
+        FROM s
+        JOIN act USING (activity_uid)
+    """)
+
+    # The hour after each sample has to be on disk for interpolation, so a
+    # sample in the last hour of a UTC day needs the next day as well.
+    c.execute("""
+        CREATE OR REPLACE VIEW weather_needed AS
+        SELECT DISTINCT cell_lat, cell_lon, CAST(ts_utc AS DATE) AS day
+        FROM weather_samples
+        UNION
+        SELECT DISTINCT cell_lat, cell_lon, CAST(ts_utc + INTERVAL 1 HOUR AS DATE)
+        FROM weather_samples
     """)
 
     if not WEATHER_HOURLY.exists():
@@ -602,15 +670,11 @@ def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
         SELECT * FROM read_parquet('{as_sql(WEATHER_HOURLY)}')
     """)
 
-    # Weather at the activity's midpoint: linear between the two surrounding
-    # hours for continuous quantities, nearest hour for direction and weather
-    # code (a mean of 350° and 10° is not 180°), and the hour *containing* the
-    # midpoint for precipitation, which Open-Meteo labels at the end of the hour
-    # it fell in. With no later hour on disk, the earlier one stands alone.
-    #
-    # One point per activity, at the start location: a 1-hour run sits inside
-    # one ~9 km model cell and one or two model hours, so a finer track-level
-    # lookup would mostly repeat the same numbers.
+    # Weather at each sample: linear between the two surrounding hours for
+    # continuous quantities, nearest hour for direction and weather code (a
+    # mean of 350° and 10° is not 180°), and the hour *containing* the sample
+    # for precipitation, which Open-Meteo labels at the end of the hour it fell
+    # in. With no later hour on disk, the earlier one stands alone.
     def lerp(col: str) -> str:
         return f"lo.{col} + (COALESCE(hi.{col}, lo.{col}) - lo.{col}) * b.frac AS {col}"
 
@@ -621,29 +685,21 @@ def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
         )
 
     c.execute(f"""
-        CREATE OR REPLACE VIEW activity_weather AS
-        WITH a AS (
-            SELECT
-                activity_uid,
-                {_cell("start_lat")} AS cell_lat,
-                {_cell("start_lon")} AS cell_lon,
-                (start_utc AT TIME ZONE 'UTC')
-                    + to_seconds(COALESCE(elapsed_sec, 0) / 2.0) AS mid_utc
-            FROM activities_unified
-            WHERE {outdoor}
-        ),
-        b AS (
+        CREATE OR REPLACE VIEW activity_weather_samples AS
+        WITH b AS (
             SELECT
                 *,
-                date_trunc('hour', mid_utc) AS h0,
-                (epoch(mid_utc) - epoch(date_trunc('hour', mid_utc))) / 3600.0 AS frac
-            FROM a
+                date_trunc('hour', ts_utc) AS h0,
+                (epoch(ts_utc) - epoch(date_trunc('hour', ts_utc))) / 3600.0 AS frac
+            FROM weather_samples
         )
         SELECT
             b.activity_uid,
-            b.mid_utc,
-            b.cell_lat,
-            b.cell_lon,
+            b.t_offset_sec,
+            b.ts_utc,
+            b.lat,
+            b.lon,
+            lo.elevation_m,
             {lerp("temperature_c")},
             {lerp("relative_humidity_pct")},
             {lerp("dew_point_c")},
@@ -661,6 +717,42 @@ def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
         LEFT JOIN weather_hourly hi
           ON hi.cell_lat = b.cell_lat AND hi.cell_lon = b.cell_lon
          AND hi.time_utc = b.h0 + INTERVAL 1 HOUR
+    """)
+
+    # One row per activity. Means for the continuous quantities, the range for
+    # temperature (a long run can warm up by several degrees), the strongest
+    # gust and wettest hour, and a speed-weighted vector mean for wind
+    # direction — the arithmetic mean of 350° and 10° is 180°. weather_code
+    # takes the max: WMO codes rise roughly with severity, so it reports the
+    # worst conditions met. `samples_missing` > 0 means some samples have no
+    # weather on disk yet, so the aggregate covers part of the activity.
+    c.execute("""
+        CREATE OR REPLACE VIEW activity_weather AS
+        SELECT
+            s.activity_uid,
+            COUNT(*)                                AS samples,
+            COUNT(*) - COUNT(w.activity_uid)        AS samples_missing,
+            avg(w.temperature_c)                    AS temperature_c,
+            min(w.temperature_c)                    AS temperature_min_c,
+            max(w.temperature_c)                    AS temperature_max_c,
+            avg(w.relative_humidity_pct)            AS relative_humidity_pct,
+            avg(w.dew_point_c)                      AS dew_point_c,
+            avg(w.apparent_temperature_c)           AS apparent_temperature_c,
+            avg(w.cloud_cover_pct)                  AS cloud_cover_pct,
+            avg(w.wind_speed_ms)                    AS wind_speed_ms,
+            max(w.wind_gusts_ms)                    AS wind_gusts_max_ms,
+            (degrees(atan2(
+                avg(w.wind_speed_ms * sin(radians(w.wind_direction_deg))),
+                avg(w.wind_speed_ms * cos(radians(w.wind_direction_deg)))
+            )) + 360) % 360                         AS wind_direction_deg,
+            max(w.precipitation_mm)                 AS precipitation_max_mm,
+            max(w.weather_code)                     AS weather_code,
+            avg(w.elevation_m)                      AS elevation_m
+        FROM weather_samples s
+        LEFT JOIN activity_weather_samples w
+          ON w.activity_uid = s.activity_uid AND w.t_offset_sec = s.t_offset_sec
+        GROUP BY s.activity_uid
+        HAVING COUNT(w.activity_uid) > 0
     """)
 
 
@@ -732,13 +824,14 @@ def show(sql: str, max_rows: int = 20) -> None:
 
 # Internal plumbing, not part of the public surface: src_* normalise the two
 # lanes' time columns for the join, overrides is the loaded CSV, and
-# strava_track_geom is the coordinate fallback, and weather_needed is the
-# weather lane's fetch plan.
+# strava_track_geom is the coordinate fallback, and weather_samples /
+# weather_needed are the weather lane's fetch plan.
 _INTERNAL = {
     "src_strava",
     "src_garmin",
     "overrides",
     "strava_track_geom",
+    "weather_samples",
     "weather_needed",
 }
 

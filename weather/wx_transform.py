@@ -40,7 +40,7 @@ def rows_from_raw(raw: dict) -> list[dict]:
             "time_utc": datetime.fromisoformat(t),
             "grid_lat": resp.get("latitude"),
             "grid_lon": resp.get("longitude"),
-            "grid_elevation_m": resp.get("elevation"),
+            "elevation_m": resp.get("elevation"),
         }
         for api_name, col in HOURLY_VARIABLES.items():
             values = hourly.get(api_name)
