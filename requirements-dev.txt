@@ -10,3 +10,9 @@
 
 ruff~=0.15.15
 pre-commit==4.6.0
+
+# Test suite. pytest~=8.4 allows 8.4.x patch releases without an edit here.
+#   venv/Scripts/python -m pytest
+# Tests build synthetic Parquet fixtures in tmp_path and never touch data/;
+# the data/-reading smoke tests skip themselves when the archive is absent.
+pytest~=8.4
