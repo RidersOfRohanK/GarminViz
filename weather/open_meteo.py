@@ -1,0 +1,84 @@
+# open_meteo.py
+#
+# Thin client for the Open-Meteo Historical Weather API.
+#
+#   https://open-meteo.com/en/docs/historical-weather-api
+#
+# Why this API: free for non-commercial use, no key, hourly reanalysis (ERA5,
+# plus ECMWF IFS at ~9 km from 2017) for any coordinate back to 1940, and every
+# variable the weather analysis needs in one call. Station-based sources
+# (Meteostat) are patchy away from airports; keyed services (Visual Crossing)
+# cap the free tier at 1,000 records/day.
+#
+# Limits on the free tier: 600 calls/minute, 5,000/hour, 10,000/day. A full
+# backfill is ~650 calls, so a short sleep between calls is plenty.
+#
+# The archive lags real time by a few days, so recent hours come back as null.
+# `is_complete` is the guard that keeps those days out of the write-once archive.
+
+from __future__ import annotations
+
+from datetime import date
+
+import requests
+
+ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+
+# API variable name -> hourly.parquet column. Order is the request order.
+HOURLY_VARIABLES = {
+    "temperature_2m": "temperature_c",
+    "relative_humidity_2m": "relative_humidity_pct",
+    "dew_point_2m": "dew_point_c",
+    "apparent_temperature": "apparent_temperature_c",
+    "precipitation": "precipitation_mm",
+    "cloud_cover": "cloud_cover_pct",
+    "wind_speed_10m": "wind_speed_ms",
+    "wind_direction_10m": "wind_direction_deg",
+    "wind_gusts_10m": "wind_gusts_ms",
+    "weather_code": "weather_code",
+}
+
+# A day is archived only when all 24 hours carry these. Others may legitimately
+# be null in some models, and requiring them would retry such a day forever.
+REQUIRED_VARIABLES = ("temperature_2m", "relative_humidity_2m", "wind_speed_10m")
+
+
+class RateLimitedError(RuntimeError):
+    """HTTP 429. Stop the run; the archive keeps everything fetched so far."""
+
+
+def request_params(lat: float, lon: float, day: date) -> dict:
+    return {
+        "latitude": f"{lat:.6f}",
+        "longitude": f"{lon:.6f}",
+        "start_date": day.isoformat(),
+        "end_date": day.isoformat(),
+        "hourly": ",".join(HOURLY_VARIABLES),
+        # GMT makes the returned hours UTC, matching how activities are keyed.
+        "timezone": "GMT",
+        "temperature_unit": "celsius",
+        "wind_speed_unit": "ms",
+        "precipitation_unit": "mm",
+    }
+
+
+def fetch_day(lat: float, lon: float, day: date, session=None) -> dict:
+    """One UTC day of hourly weather at a point. Returns the JSON as-is."""
+    get = (session or requests).get
+    r = get(ARCHIVE_URL, params=request_params(lat, lon, day), timeout=30)
+    if r.status_code == 429:
+        raise RateLimitedError("Open-Meteo rate limit hit (HTTP 429)")
+    r.raise_for_status()
+    return r.json()
+
+
+def is_complete(payload: dict) -> bool:
+    """True when the response has 24 hours with every required variable set."""
+    hourly = payload.get("hourly") or {}
+    if len(hourly.get("time") or []) != 24:
+        return False
+    for var in REQUIRED_VARIABLES:
+        values = hourly.get(var)
+        if not values or len(values) != 24 or any(v is None for v in values):
+            return False
+    return True

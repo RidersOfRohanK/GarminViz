@@ -34,7 +34,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Deliberate and ordered: project root for `schemas`, then each lane's own
 # directory so its flat imports resolve.
-for _p in (PROJECT_ROOT, PROJECT_ROOT / "garmin", PROJECT_ROOT / "unified"):
+for _p in (
+    PROJECT_ROOT,
+    PROJECT_ROOT / "garmin",
+    PROJECT_ROOT / "weather",
+    PROJECT_ROOT / "unified",
+):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
@@ -121,6 +126,7 @@ class Dataset:
     strava_streams: list[dict] = field(default_factory=list)
     garmin_activities: list[dict] = field(default_factory=list)
     garmin_records: list[dict] = field(default_factory=list)
+    weather_hourly: list[dict] = field(default_factory=list)
     overrides_csv: str | None = None
 
     def write(self) -> Dataset:
@@ -149,6 +155,13 @@ class Dataset:
             part.mkdir(parents=True, exist_ok=True)
             _write(
                 self.garmin_records, schemas.garmin_records, part / "part-0000.parquet"
+            )
+
+        if self.weather_hourly:
+            _write(
+                self.weather_hourly,
+                schemas.weather_hourly,
+                self.root / "weather" / "parquet" / "hourly.parquet",
             )
 
         if self.overrides_csv is not None:
@@ -199,6 +212,7 @@ def _point_paths_at(root: Path) -> None:
     paths.GARMIN_SESSIONS = paths.GARMIN_PARQUET / "sessions.parquet"
     paths.GARMIN_LAPS = paths.GARMIN_PARQUET / "laps.parquet"
     paths.GARMIN_RECORDS_GLOB = paths.GARMIN_PARQUET / "records" / "**" / "*.parquet"
+    paths.WEATHER_HOURLY = root / "weather" / "parquet" / "hourly.parquet"
 
     links.STRAVA_ACTIVITIES = paths.STRAVA_ACTIVITIES
     links.GARMIN_ACTIVITIES = paths.GARMIN_ACTIVITIES
@@ -212,6 +226,7 @@ def _point_paths_at(root: Path) -> None:
             "GARMIN_SESSIONS",
             "GARMIN_LAPS",
             "GARMIN_RECORDS_GLOB",
+            "WEATHER_HOURLY",
             "DB_PATH",
         ):
             setattr(_db, name, getattr(paths, name))

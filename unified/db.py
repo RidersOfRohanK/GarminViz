@@ -21,6 +21,11 @@
 #     streams_unified           one row per instant, whichever lane it came from
 #     sport_summary_unified     per-sport rollup across both lanes
 #
+#   Weather (the last two only once weather/fetch.py has run):
+#     weather_needed            the (cell, UTC day) pairs outdoor activities need
+#     weather_hourly            the weather lane's hourly Parquet, unchanged
+#     activity_weather          weather at each outdoor activity's midpoint
+#
 # Usage
 # -----
 #   from db import conn
@@ -49,9 +54,16 @@ from paths import (  # noqa: E402
     GARMIN_SESSIONS,
     STRAVA_ACTIVITIES,
     STRAVA_STREAMS_GLOB,
+    WEATHER_HOURLY,
     as_sql,
     sources_present,
 )
+
+# Appended, not prepended: the project root only needs to supply `schemas`, and
+# must not outrank this lane's own flat modules.
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent.parent))
+from schemas.weather_schemas import GRID_DEG  # noqa: E402
 
 
 def _open(read_only: bool = False) -> duckdb.DuckDBPyConnection:
@@ -523,6 +535,135 @@ def _register_streams(c: duckdb.DuckDBPyConnection) -> None:
     )
 
 
+# ── Weather ───────────────────────────────────────────────────────────────────
+
+# Outdoor, with coordinates. Coordinates already exclude nearly everything
+# indoor (a treadmill has no GPS), but a gym session can carry a session start
+# position, so the indoor markers are excluded explicitly too.
+_INDOOR_SUB_SPORTS = (
+    "treadmill",
+    "indoor_rowing",
+    "indoor_cycling",
+    "strength_training",
+)
+
+
+def _outdoor_predicate() -> str:
+    lifting = ", ".join(f"'{s}'" for s in sorted(sport_map.LIFTING_CANONICAL))
+    indoor = ", ".join(f"'{s}'" for s in _INDOOR_SUB_SPORTS)
+    return f"""start_lat IS NOT NULL
+          AND NOT COALESCE(trainer, false)
+          AND COALESCE(garmin_sub_sport, '') NOT IN ({indoor})
+          AND sport_canonical NOT IN ({lifting})"""
+
+
+def _cell(col: str) -> str:
+    """Grid index, floor(x + 0.5) exactly as wx_archive.cell_index computes it."""
+    return f"CAST(floor({col} / {GRID_DEG} + 0.5) AS INTEGER)"
+
+
+def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
+    """
+    Weather is keyed by grid cell and UTC hour, never by activity, so these
+    views do the matching. Everything stays in naive UTC: `start_utc` is
+    tz-aware and DuckDB would otherwise cast it to a date or hour in the
+    session timezone — the same gotcha as the cross-source join.
+
+    `weather_needed` is always registered; it is what weather/fetch.py reads to
+    decide what to request. The day range runs one hour past the activity's
+    end, so the hour after the midpoint is always on disk for interpolation.
+    """
+    outdoor = _outdoor_predicate()
+    c.execute(f"""
+        CREATE OR REPLACE VIEW weather_needed AS
+        WITH a AS (
+            SELECT
+                {_cell("start_lat")} AS cell_lat,
+                {_cell("start_lon")} AS cell_lon,
+                start_utc AT TIME ZONE 'UTC' AS t0,
+                (start_utc AT TIME ZONE 'UTC')
+                    + to_seconds(COALESCE(elapsed_sec, 0)) AS t1
+            FROM activities_unified
+            WHERE {outdoor}
+        )
+        SELECT DISTINCT cell_lat, cell_lon, CAST(d AS DATE) AS day
+        FROM a, UNNEST(generate_series(
+            CAST(CAST(t0 AS DATE) AS TIMESTAMP),
+            CAST(CAST(t1 + INTERVAL 1 HOUR AS DATE) AS TIMESTAMP),
+            INTERVAL 1 DAY
+        )) AS u(d)
+    """)
+
+    if not WEATHER_HOURLY.exists():
+        return
+
+    c.execute(f"""
+        CREATE OR REPLACE VIEW weather_hourly AS
+        SELECT * FROM read_parquet('{as_sql(WEATHER_HOURLY)}')
+    """)
+
+    # Weather at the activity's midpoint: linear between the two surrounding
+    # hours for continuous quantities, nearest hour for direction and weather
+    # code (a mean of 350° and 10° is not 180°), and the hour *containing* the
+    # midpoint for precipitation, which Open-Meteo labels at the end of the hour
+    # it fell in. With no later hour on disk, the earlier one stands alone.
+    #
+    # One point per activity, at the start location: a 1-hour run sits inside
+    # one ~9 km model cell and one or two model hours, so a finer track-level
+    # lookup would mostly repeat the same numbers.
+    def lerp(col: str) -> str:
+        return f"lo.{col} + (COALESCE(hi.{col}, lo.{col}) - lo.{col}) * b.frac AS {col}"
+
+    def nearest(col: str) -> str:
+        return (
+            f"CASE WHEN b.frac >= 0.5 AND hi.{col} IS NOT NULL "
+            f"THEN hi.{col} ELSE lo.{col} END AS {col}"
+        )
+
+    c.execute(f"""
+        CREATE OR REPLACE VIEW activity_weather AS
+        WITH a AS (
+            SELECT
+                activity_uid,
+                {_cell("start_lat")} AS cell_lat,
+                {_cell("start_lon")} AS cell_lon,
+                (start_utc AT TIME ZONE 'UTC')
+                    + to_seconds(COALESCE(elapsed_sec, 0) / 2.0) AS mid_utc
+            FROM activities_unified
+            WHERE {outdoor}
+        ),
+        b AS (
+            SELECT
+                *,
+                date_trunc('hour', mid_utc) AS h0,
+                (epoch(mid_utc) - epoch(date_trunc('hour', mid_utc))) / 3600.0 AS frac
+            FROM a
+        )
+        SELECT
+            b.activity_uid,
+            b.mid_utc,
+            b.cell_lat,
+            b.cell_lon,
+            {lerp("temperature_c")},
+            {lerp("relative_humidity_pct")},
+            {lerp("dew_point_c")},
+            {lerp("apparent_temperature_c")},
+            {lerp("cloud_cover_pct")},
+            {lerp("wind_speed_ms")},
+            {lerp("wind_gusts_ms")},
+            {nearest("wind_direction_deg")},
+            {nearest("weather_code")},
+            COALESCE(hi.precipitation_mm, lo.precipitation_mm) AS precipitation_mm
+        FROM b
+        JOIN weather_hourly lo
+          ON lo.cell_lat = b.cell_lat AND lo.cell_lon = b.cell_lon
+         AND lo.time_utc = b.h0
+        LEFT JOIN weather_hourly hi
+          ON hi.cell_lat = b.cell_lat AND hi.cell_lon = b.cell_lon
+         AND hi.time_utc = b.h0 + INTERVAL 1 HOUR
+    """)
+
+
 # ── Registration ──────────────────────────────────────────────────────────────
 
 
@@ -542,6 +683,7 @@ def register_all(c: duckdb.DuckDBPyConnection) -> None:
     _register_activities(c)
     _register_streams(c)
     _assert_sports_mapped(c)
+    _register_weather(c)
 
 
 def _assert_sports_mapped(c: duckdb.DuckDBPyConnection) -> None:
@@ -590,8 +732,15 @@ def show(sql: str, max_rows: int = 20) -> None:
 
 # Internal plumbing, not part of the public surface: src_* normalise the two
 # lanes' time columns for the join, overrides is the loaded CSV, and
-# strava_track_geom is the coordinate fallback.
-_INTERNAL = {"src_strava", "src_garmin", "overrides", "strava_track_geom"}
+# strava_track_geom is the coordinate fallback, and weather_needed is the
+# weather lane's fetch plan.
+_INTERNAL = {
+    "src_strava",
+    "src_garmin",
+    "overrides",
+    "strava_track_geom",
+    "weather_needed",
+}
 
 
 def list_views(include_internal: bool = False) -> list[str]:
