@@ -33,8 +33,30 @@ import open_meteo  # noqa: E402
 import wx_archive  # noqa: E402
 import wx_transform  # noqa: E402
 
-# Free tier allows 600/minute; this stays well under it.
-SLEEP_SEC = 0.2
+# Pacing. Each request sleeps in proportion to the calls Open-Meteo charges for
+# it (open_meteo.call_weight), so the run never exceeds CALLS_PER_HOUR — under
+# the free tier's 5,000/hour, and far under its 600/minute. A full backfill
+# therefore takes ~1.5 hours; it runs unattended and resumes if stopped.
+CALLS_PER_HOUR = 4000
+SEC_PER_CALL = 3600 / CALLS_PER_HOUR
+
+# On HTTP 429, back off exponentially and retry the same request: 1, 2, 4, 8,
+# 16 and 32 minutes, ~63 minutes in all — long enough to outlast the hourly
+# window, which is the limit a big backfill actually hits. If the daily cap is
+# what tripped, waiting will not clear it, so after the last retry the run
+# stops; everything fetched is already archived and the next run resumes.
+RETRY_BASE_SEC = 60
+MAX_RETRIES = 6
+
+
+def backoff_sec(attempt: int) -> float:
+    """Wait before retry number `attempt` (0-based)."""
+    return RETRY_BASE_SEC * 2**attempt
+
+
+def _sleep(seconds: float) -> None:
+    """Indirection so tests can run the pacing without waiting."""
+    time.sleep(seconds)
 
 
 def pending(con) -> list[tuple[int, int, date]]:
@@ -112,17 +134,25 @@ def run(con, limit: int | None = None, dry_run: bool = False, session=None) -> d
     if dry_run:
         return stats
 
-    for i, (day, cells) in enumerate(plan[:limit] if limit else plan):
-        if i:
-            time.sleep(SLEEP_SEC)
-        try:
-            archived, incomplete = fetch_batch(day, cells, session=session)
-        except open_meteo.RateLimitedError:
-            # Everything fetched so far is archived; the next run resumes.
-            stats["rate_limited"] = True
-            break
+    stats["retries"] = 0
+    for day, cells in plan[:limit] if limit else plan:
+        for attempt in range(MAX_RETRIES + 1):
+            try:
+                archived, incomplete = fetch_batch(day, cells, session=session)
+                break
+            except open_meteo.RateLimitedError:
+                if attempt == MAX_RETRIES:
+                    # Everything fetched so far is archived; the next run
+                    # resumes from here.
+                    stats["rate_limited"] = True
+                    return stats
+                stats["retries"] += 1
+                wait = backoff_sec(attempt)
+                print(f"  rate limited — waiting {wait / 60:.0f} min, then retrying")
+                _sleep(wait)
         stats["fetched"] += archived
         stats["incomplete"] += incomplete
+        _sleep(open_meteo.call_weight(len(cells)) * SEC_PER_CALL)
     return stats
 
 
@@ -145,11 +175,18 @@ def main() -> int:
         print("── Weather fetch ──")
         print(f"  pending cell-days : {stats['pending']:,}")
         print(f"  requests          : {stats['requests']:,} (one per UTC day)")
+        calls = open_meteo.call_weight(stats["pending"])
+        print(
+            f"  API calls charged : {calls:,.0f} "
+            f"(~{calls * SEC_PER_CALL / 60:.0f} min at {CALLS_PER_HOUR:,}/hour)"
+        )
         if args.dry_run:
             print(f"  distinct cells    : {cells:,}")
             print("  dry run — nothing requested")
             return 0
         print(f"  fetched           : {stats['fetched']:,}")
+        if stats["retries"]:
+            print(f"  rate-limit waits  : {stats['retries']}")
         if stats["incomplete"]:
             print(
                 f"  ⚠ {stats['incomplete']} day(s) not yet in the reanalysis; "

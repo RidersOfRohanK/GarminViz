@@ -14,6 +14,7 @@ No test makes a network call. The Open-Meteo client is driven by a fake session.
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from types import SimpleNamespace
 
 import duckdb
 import pyarrow.parquet as pq
@@ -83,8 +84,12 @@ class FakeSession:
     location gets that day.
     """
 
-    def __init__(self, responses: dict[str, dict] | None = None, status: int = 200):
+    def __init__(
+        self, responses: dict[str, dict] | None = None, status: int | list[int] = 200
+    ):
+        """`status` is one code for every call, or a list consumed in order."""
         self.responses = responses or {}
+        self.statuses = status if isinstance(status, list) else None
         self.status = status
         self.calls: list[dict] = []
 
@@ -94,7 +99,9 @@ class FakeSession:
         one = self.responses.get(day) or payload(date.fromisoformat(day))
         n = len(params["latitude"].split(","))
         body = one if n == 1 else [one] * n
-        status = self.status
+        status = self.statuses.pop(0) if self.statuses else self.status
+        if isinstance(status, list):  # list exhausted: succeed from here on
+            status = 200
 
         class R:
             status_code = status
@@ -114,8 +121,10 @@ def wx_dirs(tmp_path, monkeypatch):
     """Point the weather lane's archive and Parquet at a temp directory."""
     monkeypatch.setattr(wx_archive, "RAW_DIR", tmp_path / "raw" / "open_meteo")
     monkeypatch.setattr(wx_archive, "HOURLY_PARQUET", tmp_path / "hourly.parquet")
-    monkeypatch.setattr(fetch, "SLEEP_SEC", 0)
-    return tmp_path
+    slept: list[float] = []
+    monkeypatch.setattr(fetch, "_sleep", slept.append)
+    # `slept` lets a test inspect the pacing without waiting for it.
+    return SimpleNamespace(path=tmp_path, slept=slept)
 
 
 # ── The grid ──────────────────────────────────────────────────────────────────
@@ -544,6 +553,7 @@ class TestFetchRun:
             "fetched": 3,
             "incomplete": 0,
             "rate_limited": False,
+            "retries": 0,
         }
         assert fetch.pending(con) == []
 
@@ -571,10 +581,39 @@ class TestFetchRun:
         assert wx_archive.archived_cell_days() == set()
         assert len(fetch.pending(con)) == 1  # retried next run
 
-    def test_rate_limit_stops_the_run_cleanly(self, use_dataset, wx_dirs):
+    def test_persistent_rate_limit_stops_the_run_cleanly(self, use_dataset, wx_dirs):
         con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
-        stats = fetch.run(con, session=FakeSession(status=429))
+        session = FakeSession(status=429)
+        stats = fetch.run(con, session=session)
         assert stats["rate_limited"] and stats["fetched"] == 0
+        assert len(session.calls) == fetch.MAX_RETRIES + 1
+        assert wx_dirs.slept == [fetch.backoff_sec(i) for i in range(fetch.MAX_RETRIES)]
+
+    def test_backoff_doubles_and_outlasts_the_hourly_window(self):
+        waits = [fetch.backoff_sec(i) for i in range(fetch.MAX_RETRIES)]
+        assert all(b == 2 * a for a, b in zip(waits, waits[1:]))
+        assert sum(waits) > 3600
+
+    def test_a_rate_limit_is_waited_out_and_retried(self, use_dataset, wx_dirs):
+        con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
+        stats = fetch.run(con, session=FakeSession(status=[429, 429]))
+        assert not stats["rate_limited"]
+        assert (stats["retries"], stats["fetched"]) == (2, 1)
+
+    def test_pacing_is_proportional_to_the_calls_charged(self, use_dataset, wx_dirs):
+        recs = track("g1", NOON, minutes=30)  # three cells, one request
+        con, _ = use_dataset(
+            garmin_activities=[outdoor_run("g1", NOON)], garmin_records=recs
+        )
+        fetch.run(con, session=FakeSession())
+        expected = open_meteo.call_weight(3) * 3600 / fetch.CALLS_PER_HOUR
+        assert wx_dirs.slept == [pytest.approx(expected)]
+
+    def test_call_weight_counts_variables_past_ten(self):
+        """24 variables at one location for one day is charged as 2.4 calls."""
+        n = len(open_meteo.HOURLY_VARIABLES)
+        assert open_meteo.call_weight(1) == pytest.approx(n / 10)
+        assert open_meteo.call_weight(3) == pytest.approx(3 * n / 10)
 
     def test_dry_run_makes_no_requests(self, use_dataset, wx_dirs):
         con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])

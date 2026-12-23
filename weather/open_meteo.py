@@ -10,10 +10,13 @@
 # (Meteostat) are patchy away from airports; keyed services (Visual Crossing)
 # cap the free tier at 1,000 records/day.
 #
-# Limits on the free tier: 600 calls/minute, 5,000/hour, 10,000/day, where a
-# multi-location request counts once per location. Requests are batched per UTC
-# day — every location needed that day in one HTTP call — so a full backfill is
-# ~586 requests weighing ~1,900 calls, comfortably inside one day's allowance.
+# Limits on the free tier: 600 calls/minute, 5,000/hour, 10,000/day. A request
+# is WEIGHTED, not counted: once per location, and proportionally more past 10
+# variables, so 24 variables at one location for one day is 2.4 calls. The full
+# backfill is ~2,600 location-days ≈ 6,300 calls — over the hourly cap, inside
+# the daily one. fetch.py paces requests by `call_weight` to stay under the
+# hourly cap; the first backfill used a flat 0.2 s sleep, hit the per-minute
+# limit after 719 location-days, and is why this note exists.
 #
 # The archive lags real time by a few days, so recent hours come back as null.
 # `is_complete` is the guard that keeps those days out of the write-once archive.
@@ -69,6 +72,12 @@ HOURLY_VARIABLES = {
 # A day is archived only when all 24 hours carry these. Others may legitimately
 # be null in some models, and requiring them would retry such a day forever.
 REQUIRED_VARIABLES = ("temperature_2m", "relative_humidity_2m", "wind_speed_10m")
+
+
+def call_weight(n_locations: int, n_days: int = 1) -> float:
+    """How many API calls Open-Meteo charges for one request."""
+    per_location = max(1.0, len(HOURLY_VARIABLES) / 10) * max(1.0, n_days / 14)
+    return n_locations * per_location
 
 
 class RateLimitedError(RuntimeError):
