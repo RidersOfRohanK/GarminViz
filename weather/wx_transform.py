@@ -45,6 +45,9 @@ def rows_from_raw(raw: dict) -> list[dict]:
         for api_name, col in HOURLY_VARIABLES.items():
             values = hourly.get(api_name)
             row[col] = values[i] if values else None
+        # The API sends 0/1.
+        if row["is_day"] is not None:
+            row["is_day"] = bool(row["is_day"])
         rows.append(row)
     return rows
 

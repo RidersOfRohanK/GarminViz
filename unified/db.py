@@ -651,15 +651,17 @@ def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
         JOIN act USING (activity_uid)
     """)
 
-    # The hour after each sample has to be on disk for interpolation, so a
-    # sample in the last hour of a UTC day needs the next day as well.
+    # Both hours around each sample have to be on disk: interpolation uses the
+    # hour at or before it and the hour after, so a sample in the last hour of a
+    # UTC day needs the next day as well. The day of the hour *before* is
+    # fetched too, as a margin — a sample just after midnight then has the
+    # previous evening, for wider-window interpolation or "rain in the hour
+    # before" — at the cost of some extra requests.
     c.execute("""
         CREATE OR REPLACE VIEW weather_needed AS
-        SELECT DISTINCT cell_lat, cell_lon, CAST(ts_utc AS DATE) AS day
-        FROM weather_samples
-        UNION
-        SELECT DISTINCT cell_lat, cell_lon, CAST(ts_utc + INTERVAL 1 HOUR AS DATE)
-        FROM weather_samples
+        SELECT DISTINCT cell_lat, cell_lon, CAST(ts_utc + o AS DATE) AS day
+        FROM weather_samples,
+             (VALUES (INTERVAL '-1 hour'), (INTERVAL '0 hour'), (INTERVAL '1 hour')) v(o)
     """)
 
     if not WEATHER_HOURLY.exists():
@@ -671,10 +673,12 @@ def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
     """)
 
     # Weather at each sample: linear between the two surrounding hours for
-    # continuous quantities, nearest hour for direction and weather code (a
-    # mean of 350° and 10° is not 180°), and the hour *containing* the sample
-    # for precipitation, which Open-Meteo labels at the end of the hour it fell
-    # in. With no later hour on disk, the earlier one stands alone.
+    # instantaneous quantities, nearest hour for direction, daylight and
+    # weather code (a mean of 350° and 10° is not 180°), and the hour
+    # *containing* the sample for anything Open-Meteo reports over the
+    # preceding hour — rain, snowfall, sunshine and radiation are all labelled
+    # at the end of the hour they describe. With no later hour on disk, the
+    # earlier one stands alone, and `both_hours` says so.
     def lerp(col: str) -> str:
         return f"lo.{col} + (COALESCE(hi.{col}, lo.{col}) - lo.{col}) * b.frac AS {col}"
 
@@ -683,6 +687,9 @@ def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
             f"CASE WHEN b.frac >= 0.5 AND hi.{col} IS NOT NULL "
             f"THEN hi.{col} ELSE lo.{col} END AS {col}"
         )
+
+    def containing(col: str) -> str:
+        return f"COALESCE(hi.{col}, lo.{col}) AS {col}"
 
     c.execute(f"""
         CREATE OR REPLACE VIEW activity_weather_samples AS
@@ -700,16 +707,29 @@ def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
             b.lat,
             b.lon,
             lo.elevation_m,
+            hi.time_utc IS NOT NULL AS both_hours,
             {lerp("temperature_c")},
             {lerp("relative_humidity_pct")},
             {lerp("dew_point_c")},
             {lerp("apparent_temperature_c")},
+            {lerp("wet_bulb_c")},
+            {lerp("vapour_pressure_deficit_kpa")},
+            {containing("shortwave_radiation_wm2")},
+            {containing("direct_radiation_wm2")},
+            {containing("diffuse_radiation_wm2")},
+            {containing("sunshine_duration_s")},
+            {nearest("is_day")},
             {lerp("cloud_cover_pct")},
             {lerp("wind_speed_ms")},
             {lerp("wind_gusts_ms")},
             {nearest("wind_direction_deg")},
-            {nearest("weather_code")},
-            COALESCE(hi.precipitation_mm, lo.precipitation_mm) AS precipitation_mm
+            {lerp("surface_pressure_hpa")},
+            {containing("precipitation_mm")},
+            {containing("rain_mm")},
+            {containing("snowfall_cm")},
+            {lerp("snow_depth_m")},
+            {lerp("soil_moisture_m3m3")},
+            {nearest("weather_code")}
         FROM b
         JOIN weather_hourly lo
           ON lo.cell_lat = b.cell_lat AND lo.cell_lon = b.cell_lon
@@ -725,19 +745,32 @@ def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
     # direction — the arithmetic mean of 350° and 10° is 180°. weather_code
     # takes the max: WMO codes rise roughly with severity, so it reports the
     # worst conditions met. `samples_missing` > 0 means some samples have no
-    # weather on disk yet, so the aggregate covers part of the activity.
+    # weather on disk yet, so the aggregate covers part of the activity, and
+    # `samples_one_hour` counts samples that had only the earlier hour to go on.
+    # Wet bulb and dew point also keep their max: heat stress is set by the
+    # worst stretch of a run, not its average.
     c.execute("""
         CREATE OR REPLACE VIEW activity_weather AS
         SELECT
             s.activity_uid,
             COUNT(*)                                AS samples,
             COUNT(*) - COUNT(w.activity_uid)        AS samples_missing,
+            COUNT(*) FILTER (NOT w.both_hours)      AS samples_one_hour,
             avg(w.temperature_c)                    AS temperature_c,
             min(w.temperature_c)                    AS temperature_min_c,
             max(w.temperature_c)                    AS temperature_max_c,
             avg(w.relative_humidity_pct)            AS relative_humidity_pct,
             avg(w.dew_point_c)                      AS dew_point_c,
+            max(w.dew_point_c)                      AS dew_point_max_c,
             avg(w.apparent_temperature_c)           AS apparent_temperature_c,
+            avg(w.wet_bulb_c)                       AS wet_bulb_c,
+            max(w.wet_bulb_c)                       AS wet_bulb_max_c,
+            avg(w.vapour_pressure_deficit_kpa)      AS vapour_pressure_deficit_kpa,
+            avg(w.shortwave_radiation_wm2)          AS shortwave_radiation_wm2,
+            avg(w.direct_radiation_wm2)             AS direct_radiation_wm2,
+            avg(w.diffuse_radiation_wm2)            AS diffuse_radiation_wm2,
+            avg(w.sunshine_duration_s) / 3600.0     AS sunshine_fraction,
+            avg(w.is_day::INTEGER)                  AS daylight_fraction,
             avg(w.cloud_cover_pct)                  AS cloud_cover_pct,
             avg(w.wind_speed_ms)                    AS wind_speed_ms,
             max(w.wind_gusts_ms)                    AS wind_gusts_max_ms,
@@ -745,7 +778,12 @@ def _register_weather(c: duckdb.DuckDBPyConnection) -> None:
                 avg(w.wind_speed_ms * sin(radians(w.wind_direction_deg))),
                 avg(w.wind_speed_ms * cos(radians(w.wind_direction_deg)))
             )) + 360) % 360                         AS wind_direction_deg,
+            avg(w.surface_pressure_hpa)             AS surface_pressure_hpa,
             max(w.precipitation_mm)                 AS precipitation_max_mm,
+            max(w.rain_mm)                          AS rain_max_mm,
+            max(w.snowfall_cm)                      AS snowfall_max_cm,
+            avg(w.snow_depth_m)                     AS snow_depth_m,
+            avg(w.soil_moisture_m3m3)               AS soil_moisture_m3m3,
             max(w.weather_code)                     AS weather_code,
             avg(w.elevation_m)                      AS elevation_m
         FROM weather_samples s

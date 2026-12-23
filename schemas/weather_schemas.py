@@ -44,15 +44,33 @@ hourly = pa.schema(
         # column is written as ms anyway, and would read back unequal to this
         # schema.
         pa.field("time_utc", pa.timestamp("ms")),
+        # Instantaneous at the hour unless marked "sum over the preceding hour".
+        # ── heat stress
         pa.field("temperature_c", pa.float32()),  # 2 m air temperature
         pa.field("relative_humidity_pct", pa.float32()),
         pa.field("dew_point_c", pa.float32()),
         pa.field("apparent_temperature_c", pa.float32()),  # "feels like"
-        pa.field("precipitation_mm", pa.float32()),  # sum over the preceding hour
+        pa.field("wet_bulb_c", pa.float32()),
+        pa.field("vapour_pressure_deficit_kpa", pa.float32()),
+        # ── sun (radiation is the mean over the preceding hour)
+        pa.field("shortwave_radiation_wm2", pa.float32()),  # global horizontal
+        pa.field("direct_radiation_wm2", pa.float32()),
+        pa.field("diffuse_radiation_wm2", pa.float32()),
+        pa.field("sunshine_duration_s", pa.float32()),  # sum over the preceding hour
+        pa.field("is_day", pa.bool_()),
         pa.field("cloud_cover_pct", pa.float32()),
+        # ── wind
         pa.field("wind_speed_ms", pa.float32()),  # 10 m, hourly mean
         pa.field("wind_direction_deg", pa.float32()),  # direction wind blows FROM
         pa.field("wind_gusts_ms", pa.float32()),
+        # ── air density
+        pa.field("surface_pressure_hpa", pa.float32()),
+        # ── footing
+        pa.field("precipitation_mm", pa.float32()),  # sum over the preceding hour
+        pa.field("rain_mm", pa.float32()),  # sum over the preceding hour
+        pa.field("snowfall_cm", pa.float32()),  # sum over the preceding hour
+        pa.field("snow_depth_m", pa.float32()),
+        pa.field("soil_moisture_m3m3", pa.float32()),  # top 0-7 cm
         pa.field("weather_code", pa.int16()),  # WMO code
         # The model grid point the API evaluated, as it reports it. Differs from
         # the cell centre by up to half a model grid square (~4.5 km).

@@ -227,6 +227,14 @@ class TestWeatherNeeded:
         con, _ = use_dataset(garmin_activities=[outdoor_run("g1", late)])
         assert self.needed(con) == [(*CELL, DAY), (*CELL, DAY + timedelta(days=1))]
 
+    def test_an_early_sample_also_fetches_the_previous_day(self, use_dataset):
+        """The hour before 00:15 is on the previous day; fetched as margin."""
+        midnight = NOON - 12 * 3600
+        con, _ = use_dataset(
+            garmin_activities=[outdoor_run("g1", midnight, duration_sec=1800)]
+        )
+        assert self.needed(con) == [(*CELL, DAY - timedelta(days=1)), (*CELL, DAY)]
+
     def test_days_are_utc_whatever_the_session_timezone(self, use_dataset):
         con, _ = use_dataset(garmin_activities=[outdoor_run("g1", NOON)])
         con.execute("SET TimeZone = 'Pacific/Kiritimati'")  # UTC+14
@@ -304,12 +312,36 @@ class TestSampleInterpolation:
         )
         assert self.weather(con, "precipitation_mm") == [(2.5,)]
 
+    @pytest.mark.parametrize(
+        "col", ["rain_mm", "snowfall_cm", "sunshine_duration_s", "direct_radiation_wm2"]
+    )
+    def test_hourly_sums_come_from_the_containing_hour(self, use_dataset, col):
+        con, _ = use_dataset(
+            garmin_activities=[outdoor_run("g1", NOON, duration_sec=1800)],
+            weather_hourly=[
+                wx_hour(hour(12), **{col: 0.0}),
+                wx_hour(hour(13), **{col: 7.0}),
+            ],
+        )
+        assert self.weather(con, col) == [(7.0,)]
+
+    def test_both_hours_present_is_flagged(self, use_dataset):
+        con, _ = use_dataset(
+            garmin_activities=[outdoor_run("g1", NOON)],
+            weather_hourly=[wx_hour(hour(12)), wx_hour(hour(13))],
+        )
+        assert self.weather(con, "both_hours") == [(True,)]
+
     def test_missing_later_hour_falls_back_to_the_earlier(self, use_dataset):
         con, _ = use_dataset(
             garmin_activities=[outdoor_run("g1", NOON)],
             weather_hourly=[wx_hour(hour(12), temperature_c=10.0)],
         )
         assert self.weather(con, "temperature_c") == [(pytest.approx(10.0),)]
+        assert self.weather(con, "both_hours") == [(False,)]
+        assert con.execute(
+            "SELECT samples_one_hour FROM activity_weather"
+        ).fetchone() == (1,)
 
     def test_another_cells_weather_does_not_match(self, use_dataset):
         far = (CELL[0] + 1, CELL[1])
@@ -430,6 +462,30 @@ class TestOpenMeteo:
         out = open_meteo.fetch_day([(LAT, LON), (LAT + 1, LON)], DAY, session=session)
         assert len(out) == 2 and len(session.calls) == 1
         assert session.calls[0]["latitude"] == f"{LAT:.6f},{LAT + 1:.6f}"
+
+    def test_every_running_variable_is_requested(self):
+        asked = open_meteo.request_params([(LAT, LON)], DAY)["hourly"].split(",")
+        for var in (
+            "dew_point_2m",
+            "wet_bulb_temperature_2m",
+            "vapour_pressure_deficit",
+            "shortwave_radiation",
+            "surface_pressure",
+            "soil_moisture_0_to_7cm",
+        ):
+            assert var in asked
+
+    def test_every_variable_has_a_schema_column(self):
+        cols = set(schemas.weather_hourly.names)
+        assert set(open_meteo.HOURLY_VARIABLES.values()) <= cols
+
+    def test_is_day_becomes_a_boolean(self):
+        raw = {
+            "request": {"cell_lat": 1, "cell_lon": 2},
+            "response": payload(DAY, is_day=[0] * 12 + [1] * 12),
+        }
+        rows = wx_transform.rows_from_raw(raw)
+        assert [r["is_day"] for r in rows[11:13]] == [False, True]
 
     def test_requests_ask_for_utc_and_si_units(self):
         params = open_meteo.request_params([(LAT, LON)], DAY)

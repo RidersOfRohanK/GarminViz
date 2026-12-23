@@ -160,7 +160,24 @@ def main() -> int:
 
     rows = wx_transform.rebuild()
     print(f"  hourly.parquet    : {rows:,} rows → {wx_archive.HOURLY_PARQUET}")
+
+    if not args.rebuild:
+        db.register_all(db.conn)  # pick up the Parquet just written
+        c = coverage(db.conn)
+        print(
+            f"  samples           : {c['samples']:,} — {c['with_weather']:,} with "
+            f"weather, {c['both_hours']:,} with both surrounding hours"
+        )
     return 1 if not args.rebuild and stats["rate_limited"] else 0
+
+
+def coverage(con) -> dict:
+    """How many samples have weather, and how many had both hours around them."""
+    total = con.execute("SELECT COUNT(*) FROM weather_samples").fetchone()[0]
+    with_wx, both = con.execute(
+        "SELECT COUNT(*), COUNT(*) FILTER (both_hours) FROM activity_weather_samples"
+    ).fetchone()
+    return {"samples": total, "with_weather": with_wx, "both_hours": both}
 
 
 if __name__ == "__main__":
