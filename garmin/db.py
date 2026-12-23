@@ -66,33 +66,57 @@ def _register_views(c: duckdb.DuckDBPyConnection) -> None:
             SELECT
                 garmin_activity_id,
                 sport,
+                sub_sport,
 
                 -- timestamps
                 epoch_ms(start_time * 1000) AS start_ts_utc,
                 epoch_ms(end_time   * 1000) AS end_ts_utc,
                 duration_sec,
-                ROUND(duration_sec / 60.0, 2) AS duration_min,
+                moving_time_sec,
+                ROUND(duration_sec    / 60.0, 2) AS duration_min,
+                ROUND(moving_time_sec / 60.0, 2) AS moving_min,
 
                 -- distance
                 total_distance_m,
                 ROUND(total_distance_m / 1000.0,   3) AS distance_km,
                 ROUND(total_distance_m / 1609.344, 3) AS distance_mi,
 
-                -- elevation
+                -- elevation. Smoothed from the record stream; still reads
+                -- ~73 m high against Strava, which DEM-corrects. Prefer
+                -- Strava's figure wherever a cross-source link exists.
                 total_ascent_m,
+                total_descent_m,
                 ROUND(total_ascent_m * 3.28084, 1) AS ascent_ft,
 
-                -- pace (min/km)
-                CASE WHEN total_distance_m > 0 AND duration_sec > 0
-                     THEN ROUND((duration_sec / 60.0) / (total_distance_m / 1000.0), 4)
+                -- pace: moving time, to match the Strava lane's definition
+                CASE WHEN total_distance_m > 0 AND moving_time_sec > 0
+                     THEN ROUND((moving_time_sec / 60.0) / (total_distance_m / 1000.0), 4)
                 END AS pace_min_per_km,
 
-                -- heart rate & power
+                -- speed
+                avg_speed_ms,
+                max_speed_ms,
+
+                -- heart rate, cadence & power
                 avg_hr,
                 max_hr,
+                avg_cadence,
+                max_cadence,
                 avg_power,
+                max_power,
                 normalized_power,
                 calories,
+
+                -- Garmin-only load metrics (no Strava equivalent)
+                total_training_effect,
+                total_anaerobic_training_effect,
+
+                -- geometry, derived from the record stream. Never from
+                -- Strava, whose summary coordinates are privacy-obfuscated
+                -- to ~500 m on about half of all activities.
+                start_lat, start_lon,
+                end_lat,   end_lon,
+                bbox_north, bbox_south, bbox_east, bbox_west,
 
                 source_file_id
             FROM garmin_activities
@@ -102,12 +126,13 @@ def _register_views(c: duckdb.DuckDBPyConnection) -> None:
             CREATE OR REPLACE VIEW garmin_sport_summary AS
             SELECT
                 sport,
-                COUNT(*)                                   AS activity_count,
-                ROUND(SUM(total_distance_m / 1000.0), 1)  AS total_km,
-                ROUND(SUM(duration_sec) / 3600.0, 1)      AS total_hours,
-                ROUND(AVG(total_distance_m / 1000.0), 2)  AS avg_km,
-                ROUND(AVG(avg_hr), 1)                     AS avg_hr,
-                epoch_ms(MAX(start_time) * 1000)::DATE    AS last_activity
+                COUNT(*)                                     AS activity_count,
+                ROUND(SUM(total_distance_m / 1000.0), 1)     AS total_km,
+                ROUND(SUM(moving_time_sec) / 3600.0, 1)      AS total_hours,
+                ROUND(AVG(total_distance_m / 1000.0), 2)     AS avg_km,
+                ROUND(AVG(avg_hr), 1)                        AS avg_hr,
+                ROUND(AVG(total_training_effect), 2)         AS avg_training_effect,
+                epoch_ms(MAX(start_time) * 1000)::DATE       AS last_activity
             FROM garmin_activities
             GROUP BY sport
             ORDER BY total_km DESC

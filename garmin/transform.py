@@ -66,93 +66,219 @@ def _atomic_write(table: pa.Table, dest: Path) -> None:
 
 # ── Activity-level summary builder ────────────────────────────────────────────
 
+# Half-width of the centred rolling mean applied to record altitude before
+# integrating ascent/descent. 15 either side is roughly a 31-second window at
+# the 1 Hz the watch records at. Raw per-record deltas integrate GPS and
+# barometric noise: unsmoothed they overshoot Strava by a median 228 m and
+# report ~110 m of climb on treadmill runs. Smoothing roughly halves both (+73 m
+# and ~49 m), beating the device's own total_ascent (+84 m) without matching
+# Strava, which substitutes DEM elevation. Indoor barometric drift is real
+# signal the filter cannot remove, so treadmill gain is reduced, not zeroed.
+_ALT_SMOOTH_HALFWIDTH = 15
+
+
+def _rolling_mean(vals: list[float], halfwidth: int) -> list[float]:
+    """Centred rolling mean, shrinking the window at both ends."""
+    n = len(vals)
+    if n == 0:
+        return []
+    prefix = [0.0] * (n + 1)
+    for i, v in enumerate(vals):
+        prefix[i + 1] = prefix[i] + v
+    out = []
+    for i in range(n):
+        lo = max(0, i - halfwidth)
+        hi = min(n, i + halfwidth + 1)
+        out.append((prefix[hi] - prefix[lo]) / (hi - lo))
+    return out
+
+
+def _smoothed_ascent_descent(records: list[dict]) -> tuple[float | None, float | None]:
+    """
+    Integrate positive / negative altitude deltas over a smoothed altitude
+    series. Returns (ascent_m, descent_m), both None when there is no altitude.
+    """
+    series = [
+        (r["timestamp"], r["altitude"])
+        for r in records
+        if r.get("timestamp") is not None and r.get("altitude") is not None
+    ]
+    if len(series) < 2:
+        return None, None
+    series.sort(key=lambda t: t[0])
+    smoothed = _rolling_mean([a for _, a in series], _ALT_SMOOTH_HALFWIDTH)
+    ascent = descent = 0.0
+    for i in range(1, len(smoothed)):
+        delta = smoothed[i] - smoothed[i - 1]
+        if delta > 0:
+            ascent += delta
+        else:
+            descent -= delta
+    return ascent, descent
+
+
+def _track_geometry(records: list[dict]) -> dict:
+    """
+    Start/end point and bounding box from the record stream.
+
+    The record stream is the only full-resolution coordinate source available.
+    Strava's summary start_latlng/end_latlng are privacy-zone obfuscated to
+    ~500 m on about half of all activities, so they are never used for this.
+    """
+    pts = [
+        (r["timestamp"], r["lat"], r["lon"])
+        for r in records
+        if r.get("timestamp") is not None
+        and r.get("lat") is not None
+        and r.get("lon") is not None
+    ]
+    if not pts:
+        return {}
+    pts.sort(key=lambda t: t[0])
+    lats = [p[1] for p in pts]
+    lons = [p[2] for p in pts]
+    return {
+        "start_lat": pts[0][1],
+        "start_lon": pts[0][2],
+        "end_lat": pts[-1][1],
+        "end_lon": pts[-1][2],
+        "bbox_north": max(lats),
+        "bbox_south": min(lats),
+        "bbox_east": max(lons),
+        "bbox_west": min(lons),
+    }
+
 
 def _build_activity_row(fit: DecodedFit) -> dict | None:
     """
     Derive a single activities row from sessions + records.
     Returns None if there is no session data at all.
+
+    Summary metrics are read off the FIT session message wherever the device
+    reports them, falling back to the record stream only when it does not.
+    Measured against Strava on 558 cross-matched activities, Strava's
+    equivalents are relays of these same session fields (calories match
+    exactly, max HR to within 2 bpm, avg HR to a p90 of 1.1 bpm), so there is
+    nothing gained by preferring Strava and coverage to gain by not.
+
+    Two deliberate exceptions:
+      - ascent/descent are derived from a smoothed record series, which beats
+        the device's own total_ascent (see _smoothed_ascent_descent)
+      - average speed is distance / moving_time rather than a mean of the speed
+        stream: a ratio of two quantities that already agree with Strava
+        exactly, landing a p90 of 0.002 m/s instead of 0.097
     """
     if not fit.sessions:
         return None
 
-    # Aggregate across all session messages for this file
-    start_times = [s["start_time"] for s in fit.sessions if s["start_time"]]
-    end_times = [s["end_time"] for s in fit.sessions if s["end_time"]]
-
+    sessions = fit.sessions
+    start_times = [s["start_time"] for s in sessions if s["start_time"]]
+    end_times = [s["end_time"] for s in sessions if s["end_time"]]
     if not start_times:
         return None
 
     start = min(start_times)
     end = max(end_times) if end_times else None
 
-    # Prefer session-level totals; fall back to summing across sessions
-    def _sum_field(field: str) -> float | None:
-        vals = [s[field] for s in fit.sessions if s.get(field) is not None]
+    def _first(name: str):
+        """First non-null value across session messages."""
+        return next((s.get(name) for s in sessions if s.get(name) is not None), None)
+
+    def _sum(name: str) -> float | None:
+        vals = [s[name] for s in sessions if s.get(name) is not None]
         return sum(vals) if vals else None
 
-    def _wavg_field(val_field: str, weight_field: str) -> float | None:
+    def _max(name: str) -> float | None:
+        vals = [s[name] for s in sessions if s.get(name) is not None]
+        return max(vals) if vals else None
+
+    def _wavg(name: str, weight: str = "total_timer_time") -> float | None:
+        """Timer-time-weighted mean across session messages."""
         pairs = [
-            (s[val_field], s[weight_field])
-            for s in fit.sessions
-            if s.get(val_field) is not None and s.get(weight_field)
+            (s[name], s[weight])
+            for s in sessions
+            if s.get(name) is not None and s.get(weight)
         ]
         if not pairs:
-            return None
+            return _first(name)
         total_w = sum(w for _, w in pairs)
-        return sum(v * w for v, w in pairs) / total_w if total_w else None
+        if not total_w:
+            return _first(name)
+        return sum(v * w for v, w in pairs) / total_w
 
-    # Sport from first session
-    sport = fit.sessions[0].get("sport") if fit.sessions else None
+    def _record_mean(name: str) -> float | None:
+        vals = [r[name] for r in fit.records if r.get(name) is not None]
+        return sum(vals) / len(vals) if vals else None
 
-    # HR / power aggregated from records for accuracy
-    hr_vals = [r["heart_rate"] for r in fit.records if r.get("heart_rate") is not None]
-    power_vals = [r["power"] for r in fit.records if r.get("power") is not None]
+    def _record_max(name: str) -> float | None:
+        vals = [r[name] for r in fit.records if r.get(name) is not None]
+        return max(vals) if vals else None
 
-    avg_hr = sum(hr_vals) / len(hr_vals) if hr_vals else None
-    max_hr = max(hr_vals) if hr_vals else None
-    avg_power = sum(power_vals) / len(power_vals) if power_vals else None
+    moving_time = _sum("total_timer_time")
+    elapsed = (end - start) if end else None
 
-    # Ascent: sum positive altitude deltas from records
-    altitudes = [r["altitude"] for r in fit.records if r.get("altitude") is not None]
-    total_ascent = None
-    if len(altitudes) > 1:
-        total_ascent = sum(
-            max(0.0, altitudes[i] - altitudes[i - 1]) for i in range(1, len(altitudes))
-        )
+    total_distance = _sum("total_distance_m")
+    if total_distance is None:
+        total_distance = _record_max("distance")
 
-    # Calories: first session that has it
-    calories = next(
-        (s.get("calories") for s in fit.sessions if s.get("calories") is not None),
-        None,
-    )
+    # Average speed as a ratio, not a stream mean - see docstring.
+    avg_speed = None
+    if total_distance and moving_time:
+        avg_speed = total_distance / moving_time
 
-    total_distance = (
-        _sum_field("total_distance_m")
-        if "total_distance_m" in (fit.sessions[0] if fit.sessions else {})
-        else None
-    )
-    # sessions rows don't have total_distance_m yet — derive from the last records row
-    if total_distance is None and fit.records:
-        distances = [
-            r["distance"] for r in fit.records if r.get("distance") is not None
-        ]
-        total_distance = max(distances) if distances else None
+    ascent, descent = _smoothed_ascent_descent(fit.records)
 
-    return {
+    geometry = _track_geometry(fit.records)
+    if not geometry:
+        # No GPS in the record stream; fall back to the device's own corners.
+        geometry = {
+            "start_lat": _first("start_lat"),
+            "start_lon": _first("start_lon"),
+            "end_lat": _first("end_lat"),
+            "end_lon": _first("end_lon"),
+            "bbox_north": _max("nec_lat"),
+            "bbox_south": _first("swc_lat"),
+            "bbox_east": _max("nec_lon"),
+            "bbox_west": _first("swc_lon"),
+        }
+
+    row = {
         "garmin_activity_id": fit.garmin_activity_id,
         "start_time": start,
         "end_time": end,
-        "duration_sec": (end - start) if end else None,
-        "sport": sport,
+        "duration_sec": elapsed,
+        "moving_time_sec": moving_time,
+        "start_local_epoch": (
+            start + fit.utc_offset_sec if fit.utc_offset_sec is not None else None
+        ),
+        "utc_offset_sec": fit.utc_offset_sec,
+        "sport": _first("sport"),
+        "sub_sport": _first("sub_sport"),
         "total_distance_m": total_distance,
-        "total_ascent_m": total_ascent,
-        "avg_hr": avg_hr,
-        "max_hr": max_hr,
-        "avg_power": avg_power,
-        "normalized_power": None,  # requires 30s rolling avg — not computed here
-        "calories": calories,
+        "total_ascent_m": ascent,
+        "total_descent_m": descent,
+        "avg_hr": _wavg("avg_heart_rate") or _record_mean("heart_rate"),
+        "max_hr": _max("max_heart_rate") or _record_max("heart_rate"),
+        # Running cadence is the per-leg figure Strava reports; plain
+        # avg_cadence agrees with it to a p90 of 1.8 rpm when present.
+        "avg_cadence": _wavg("avg_running_cadence") or _wavg("avg_cadence"),
+        "max_cadence": _max("max_cadence"),
+        "avg_speed_ms": avg_speed,
+        # enhanced_max_speed, not max_speed: the unenhanced field is unscaled
+        # on some files and lands a p90 of 62 m/s away from Strava.
+        "max_speed_ms": _max("enhanced_max_speed") or _max("max_speed"),
+        "avg_power": _wavg("avg_power") or _record_mean("power"),
+        "max_power": _max("max_power") or _record_max("power"),
+        # The watch computes this itself - it is not, as previously assumed,
+        # unavailable without a 30s rolling average.
+        "normalized_power": _wavg("normalized_power"),
+        "calories": _sum("total_calories"),
+        "total_training_effect": _max("total_training_effect"),
+        "total_anaerobic_training_effect": _max("total_anaerobic_training_effect"),
         "source_file_id": fit.source_file_id,
     }
+    row.update(geometry)
+    return row
 
 
 # ── Public builders ────────────────────────────────────────────────────────────

@@ -79,6 +79,7 @@ def _extract_activity(a: dict) -> dict:
         "description": _s(a.get("description")),
         "sport_type": _s(a.get("sport_type")),
         "type": _s(a.get("type")),
+        "device_name": _s(a.get("device_name")),
         "start_date": _ts(a.get("start_date")),
         "start_date_local": _ts(a.get("start_date_local")),
         "timezone": _s(a.get("timezone")),

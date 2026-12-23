@@ -106,6 +106,17 @@ class DecodedFit:
     # Garmin activity ID extracted from file_id or device_info messages
     garmin_activity_id: str = ""
 
+    # Seconds to add to a UTC timestamp to get the wall-clock time the athlete
+    # saw. Derived from the FIT `activity` message as
+    # `local_timestamp - timestamp`. It genuinely varies with travel (+3h, -5h
+    # and -7h all appear in this archive), so it cannot be assumed constant.
+    #
+    # This is the only local-time source for Garmin-only activities. Without it
+    # they can only be bucketed by UTC date, which is wrong for 22 of them (and
+    # for 28% of all activities that have both timestamps) because a US evening
+    # run falls on the next UTC day.
+    utc_offset_sec: int | None = None
+
     # FIT file_id.type — 'activity' for real workouts. A Garmin bulk export is
     # mostly *not* activities: monitoring_b (daily steps/HR), '49' (sleep),
     # '68' (HRV), and a couple of unidentified numeric types. Only 'activity'
@@ -142,6 +153,45 @@ def _extract_garmin_id(messages: dict, file_stem: str) -> str:
     return file_stem
 
 
+def _coord(val) -> float | None:
+    """
+    FIT position fields are semicircles. The SDK sometimes applies the scale
+    itself, so treat anything implausibly large as raw semicircles.
+    """
+    if val is None:
+        return None
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(v) or math.isinf(v):
+        return None
+    if abs(v) > 180.0:
+        return _semicircles_to_degrees(v)
+    return v
+
+
+def _extract_utc_offset(messages: dict) -> int | None:
+    """
+    Seconds between the activity's local wall clock and UTC.
+
+    The FIT `activity` message carries both `timestamp` (UTC) and
+    `local_timestamp` (the same instant as local wall-clock time), so their
+    difference is the offset in effect when the activity was recorded.
+    """
+    for mesg in messages.get("activity_mesgs", []):
+        local = _garmin_ts_to_epoch(mesg.get("local_timestamp"))
+        utc = _garmin_ts_to_epoch(mesg.get("timestamp"))
+        if local is None or utc is None:
+            continue
+        offset = local - utc
+        # Real offsets run -12h..+14h. Anything outside that is a decode
+        # artifact, not a timezone.
+        if -12 * 3600 <= offset <= 14 * 3600:
+            return int(offset)
+    return None
+
+
 def _extract_sessions(messages: dict, aid: str, source_file_id: str) -> list[dict]:
     rows = []
     for mesg in messages.get("session_mesgs", []):
@@ -156,10 +206,46 @@ def _extract_sessions(messages: dict, aid: str, source_file_id: str) -> list[dic
                 "end_time": end,
                 "sport": _safe_str(mesg.get("sport")),
                 "sub_sport": _safe_str(mesg.get("sub_sport")),
+                "sport_profile_name": _safe_str(mesg.get("sport_profile_name")),
                 "trigger": _safe_str(mesg.get("trigger")),
                 "device_id": _safe_str(mesg.get("device_index")),
                 "total_elapsed_time": total_elapsed,
                 "total_timer_time": _safe_int(mesg.get("total_timer_time")),
+                "total_distance_m": _safe_float(mesg.get("total_distance")),
+                "total_calories": _safe_int(mesg.get("total_calories")),
+                "avg_heart_rate": _safe_float(mesg.get("avg_heart_rate")),
+                "max_heart_rate": _safe_float(mesg.get("max_heart_rate")),
+                "avg_cadence": _safe_float(mesg.get("avg_cadence")),
+                "max_cadence": _safe_float(mesg.get("max_cadence")),
+                "avg_running_cadence": _safe_float(mesg.get("avg_running_cadence")),
+                "avg_speed": _safe_float(mesg.get("enhanced_avg_speed"))
+                or _safe_float(mesg.get("avg_speed")),
+                "max_speed": _safe_float(mesg.get("max_speed")),
+                "enhanced_max_speed": _safe_float(mesg.get("enhanced_max_speed")),
+                "total_ascent": _safe_float(mesg.get("total_ascent")),
+                "total_descent": _safe_float(mesg.get("total_descent")),
+                "avg_power": _safe_float(mesg.get("avg_power")),
+                "max_power": _safe_float(mesg.get("max_power")),
+                "normalized_power": _safe_float(mesg.get("normalized_power")),
+                "total_training_effect": _safe_float(mesg.get("total_training_effect")),
+                "total_anaerobic_training_effect": _safe_float(
+                    mesg.get("total_anaerobic_training_effect")
+                ),
+                "start_lat": _coord(mesg.get("start_position_lat")),
+                "start_lon": _coord(mesg.get("start_position_long")),
+                "end_lat": _coord(mesg.get("end_position_lat")),
+                "end_lon": _coord(mesg.get("end_position_long")),
+                "avg_vertical_oscillation": _safe_float(
+                    mesg.get("avg_vertical_oscillation")
+                ),
+                "avg_stance_time": _safe_float(mesg.get("avg_stance_time")),
+                "avg_vertical_ratio": _safe_float(mesg.get("avg_vertical_ratio")),
+                "avg_step_length": _safe_float(mesg.get("avg_step_length")),
+                "total_strides": _safe_int(mesg.get("total_strides")),
+                "nec_lat": _coord(mesg.get("nec_lat")),
+                "nec_lon": _coord(mesg.get("nec_long")),
+                "swc_lat": _coord(mesg.get("swc_lat")),
+                "swc_lon": _coord(mesg.get("swc_long")),
                 "source_file_id": source_file_id,
             }
         )
@@ -266,6 +352,7 @@ def decode_fit(file_path: Path) -> DecodedFit:
         source_file_id=source_file_id,
         garmin_activity_id=aid,
         file_type=file_type,
+        utc_offset_sec=_extract_utc_offset(messages),
         sessions=_extract_sessions(messages, aid, source_file_id),
         laps=_extract_laps(messages, aid, source_file_id),
         records=_extract_records(messages, aid, source_file_id),
