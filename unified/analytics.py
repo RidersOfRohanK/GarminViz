@@ -82,6 +82,7 @@ import argparse
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -625,6 +626,138 @@ def last_run(unit: str = "mi", hr_rest: float = DEFAULT_HR_REST) -> dict | None:
     return r
 
 
+# ── Weather ────────────────────────────────────────────────────────────────────
+
+# Runners' dew-point guidance, in °F because that is how it is published and
+# quoted: under 50 is comfortable, each 5° above slows you a little more, and
+# past 75 the pace hit is large and the risk real.
+DEW_BANDS_F = [
+    (None, 50, "< 50°F", "comfortable"),
+    (50, 55, "50–55°F", "noticeable"),
+    (55, 60, "55–60°F", "slightly hard"),
+    (60, 65, "60–65°F", "hard"),
+    (65, 70, "65–70°F", "very hard"),
+    (70, 75, "70–75°F", "extreme"),
+    (75, None, "75°F +", "dangerous"),
+]
+
+# Efficiency rises with fitness over months, so raw EF against heat mixes the
+# two: a fitter summer looks cooler than it was. Each run is compared with the
+# median EF of steady runs within ±6 months — long enough to span every season,
+# so the seasonal heat effect survives, short enough to follow fitness. A
+# 90-day window would mostly hold same-season runs and average the heat away.
+_BASELINE_WINDOW = "365D"
+_BASELINE_MIN_RUNS = 10
+
+
+def _c_to_f(c):
+    return c * 9 / 5 + 32
+
+
+def run_weather() -> pd.DataFrame:
+    """
+    Every outdoor run that has weather, with its efficiency against a baseline.
+
+    Weather comes from `activity_weather` (averaged over 15-minute samples along
+    the track). EF comes from `aerobic_decoupling`, so only runs of 30+ minutes
+    with HR streams carry it, and ``ef_vs_baseline_pct`` is set only for steady
+    ones: on interval or progression runs EF reflects the workout's structure,
+    not how the conditions treated you.
+
+    Returns an empty frame when the weather lane has not been run.
+
+    Returns
+    -------
+    pd.DataFrame
+        activity_uid, activity_date, name, distance_m, moving_sec, avg_hr,
+        temperature_c, dew_point_c, dew_point_max_c, wet_bulb_c,
+        apparent_temperature_c, relative_humidity_pct, wind_speed_ms,
+        rain_max_mm, snow_depth_m, sunshine_fraction, weather_code,
+        temperature_f, dew_point_f, wet_bulb_f, heat_sum_f, ef, steady,
+        ef_baseline, ef_vs_baseline_pct.
+    """
+    views = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+    if "activity_weather" not in views:
+        return pd.DataFrame()
+
+    df = conn.execute("""
+        SELECT a.activity_uid, a.activity_date, a.name, a.distance_m,
+               a.moving_sec, a.avg_hr,
+               w.temperature_c, w.dew_point_c, w.dew_point_max_c, w.wet_bulb_c,
+               w.apparent_temperature_c, w.relative_humidity_pct,
+               w.wind_speed_ms, w.rain_max_mm, w.snow_depth_m,
+               w.sunshine_fraction, w.weather_code
+        FROM   activities_unified_clean a
+        JOIN   activity_weather w USING (activity_uid)
+        WHERE  a.sport_canonical = 'running'
+        ORDER BY a.activity_date, a.activity_uid
+    """).df()
+
+    dec = aerobic_decoupling()[["activity_uid", "ef", "steady"]]
+    df = df.merge(dec, on="activity_uid", how="left")
+
+    for c in ("temperature", "dew_point", "wet_bulb"):
+        df[f"{c}_f"] = _c_to_f(df[f"{c}_c"])
+    # The runner's rule of thumb: temperature + dew point in °F. Under ~100 has
+    # no effect; past ~150 pace suffers clearly; past ~180 is hard to run in.
+    df["heat_sum_f"] = df["temperature_f"] + df["dew_point_f"]
+
+    steady = df[df["ef"].notna() & df["steady"].eq(True)].copy()
+    steady["d"] = pd.to_datetime(steady["activity_date"])
+    base = (
+        steady.set_index("d")["ef"]
+        .rolling(_BASELINE_WINDOW, center=True, min_periods=_BASELINE_MIN_RUNS)
+        .median()
+    )
+    steady["ef_baseline"] = base.to_numpy()
+    df = df.merge(
+        steady[["activity_uid", "ef_baseline"]], on="activity_uid", how="left"
+    )
+    df["ef_vs_baseline_pct"] = (df["ef"] / df["ef_baseline"] - 1) * 100
+    return df
+
+
+def heat_effect(df: pd.DataFrame | None = None) -> dict:
+    """
+    How efficiency moves with dew point: a least-squares slope of EF-vs-baseline
+    against dew point, as % per 10 °F, plus the per-band medians.
+    """
+    df = run_weather() if df is None else df
+    fit = df.dropna(subset=["ef_vs_baseline_pct", "dew_point_f"])
+    slope = None
+    if len(fit) >= 20:
+        slope = float(np.polyfit(fit["dew_point_f"], fit["ef_vs_baseline_pct"], 1)[0])
+
+    bands = []
+    for lo, hi, label, feel in DEW_BANDS_F:
+        m = pd.Series(True, index=df.index)
+        if lo is not None:
+            m &= df["dew_point_f"] >= lo
+        if hi is not None:
+            m &= df["dew_point_f"] < hi
+        sub = df[m]
+        rel = sub["ef_vs_baseline_pct"].dropna()
+        bands.append(
+            {
+                "label": label,
+                "feel": feel,
+                "lo": lo,
+                "hi": hi,
+                "runs": int(len(sub)),
+                "with_ef": int(len(rel)),
+                "temperature_f": float(sub["temperature_f"].median())
+                if len(sub)
+                else None,
+                "ef_vs_baseline_pct": float(rel.median()) if len(rel) >= 3 else None,
+            }
+        )
+    return {
+        "slope_pct_per_10f": None if slope is None else slope * 10,
+        "bands": bands,
+        "n": len(fit),
+    }
+
+
 # ── Pretty printers ────────────────────────────────────────────────────────────
 
 _HEAD = f"  {'Date':<12} {'Daily':>9} {'7 day':>9} {'28 day':>9} {'90 day':>9}"
@@ -823,6 +956,45 @@ def print_last_run(unit: str = "mi", hr_rest: float = DEFAULT_HR_REST) -> None:
     print(f"  Form       CTL {f(r['ctl'])} · ATL {f(r['atl'])} · TSB {f(r['tsb'])}\n")
 
 
+def print_weather() -> None:
+    """Efficiency against dew point, per runners' dew-point band."""
+    df = run_weather()
+    if df.empty:
+        print("No weather yet — run `python weather/fetch.py` first.")
+        return
+    h = heat_effect(df)
+    print("\n── Running in the heat ────────────────────────────────────")
+    print(
+        f"  {len(df)} outdoor runs with weather · {h['n']} steady runs of 30+ min\n"
+        f"  carry EF, compared with the median of steady runs within ±6 months"
+    )
+    if h["slope_pct_per_10f"] is not None:
+        print(
+            f"  Efficiency moves {h['slope_pct_per_10f']:+.1f}% per +10°F of dew point"
+        )
+    print(
+        f"\n  {'Dew point':<10} {'Feels':<14} {'Runs':>5} {'Med °F':>7}"
+        f" {'Steady':>7} {'EF vs base':>11}"
+    )
+    print("  " + "─" * 59)
+    for b in h["bands"]:
+        t = "—" if b["temperature_f"] is None else f"{b['temperature_f']:.0f}"
+        e = (
+            "—"
+            if b["ef_vs_baseline_pct"] is None
+            else f"{b['ef_vs_baseline_pct']:+.1f}%"
+        )
+        print(
+            f"  {b['label']:<10} {b['feel']:<14} {b['runs']:>5} {t:>7}"
+            f" {b['with_ef']:>7} {e:>11}"
+        )
+    print(
+        "\n  Med °F is the median air temperature in the band. 'EF vs base' is the\n"
+        "  median over the band's steady runs (3+ needed; — means too few). Bands\n"
+        "  with few steady runs are noisy — read the slope above first.\n"
+    )
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 
@@ -931,6 +1103,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--last-run", action="store_true", help="Most recent run")
     parser.add_argument(
+        "--weather", action="store_true", help="Efficiency against dew point"
+    )
+    parser.add_argument(
         "--hr-rest",
         type=float,
         default=DEFAULT_HR_REST,
@@ -948,6 +1123,9 @@ if __name__ == "__main__":
         sys.exit(0)
     if args.last_run:
         print_last_run(args.unit, args.hr_rest)
+        sys.exit(0)
+    if args.weather:
+        print_weather()
         sys.exit(0)
 
     if args.compare:
