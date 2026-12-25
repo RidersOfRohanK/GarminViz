@@ -560,6 +560,16 @@ function LastRun({ run, unit, limit }) {
           {run.te !== null && <> · training effect {fmt(run.te, 1)}</>}
           {run.steady === false && <> · unsteady pacing, so decoupling is not a clean drift reading</>}
         </p>
+        {run.weather && D.heat && (
+          <p>
+            {fmt(run.weather.temp, 0)}
+            {D.heat.temp_unit}, dew point {fmt(run.weather.dew, 0)}
+            {D.heat.temp_unit}, {fmt(run.weather.rh, 0)}% humidity, wind{" "}
+            {fmt(run.weather.wind, 0)} {D.heat.wind_unit}
+            {run.weather.rain > 0 && <>, rain {fmt(run.weather.rain, 1)} mm/h</>}
+            {run.weather.snow && <>, snow on the ground</>}
+          </p>
+        )}
       </div>
       <div className="mini-grid">
         {cells.map(([label, value, u]) => (
@@ -1016,6 +1026,438 @@ function DecouplingChart({ runs, limit, warmup }) {
   );
 }
 
+// ── Weather ───────────────────────────────────────────────────────────────────
+// One y-axis per chart: efficiency in the heat chart, temperature in the
+// conditions chart (dew point and air temperature share the unit, so they share
+// the axis). Temperatures arrive in display units (°F for miles, °C for km);
+// the temperature + dew point sum is always °F, the scale the rule of thumb is
+// published on.
+
+const HEAT_METRICS = [
+  { key: "dew", label: "Dew point", bin: 5, unitless: false },
+  { key: "temp", label: "Temperature", bin: 5, unitless: false },
+  { key: "wet_bulb", label: "Wet bulb", bin: 5, unitless: false },
+  { key: "heat_sum_f", label: "Temp + dew point", bin: 10, unitless: true },
+];
+const REL_CLAMP = [-20, 20];
+const BIN_MIN = 5;
+
+function HeatChart({ runs, heat }) {
+  const [metric, setMetric] = useState("dew");
+  const [hover, setHover] = useState(null);
+  const svgRef = useRef(null);
+  const W = 960;
+  const H = 300;
+  const M = { top: 14, right: 72, bottom: 34, left: 48 };
+  const m = HEAT_METRICS.find((x) => x.key === metric);
+  const unit = m.unitless ? "°F" : heat.temp_unit;
+
+  const geo = useMemo(() => {
+    const pts = runs.filter((r) => r.rel !== null && r[metric] !== null);
+    if (!pts.length) return null;
+    const xs = pts.map((r) => r[metric]);
+    const lo = Math.floor(Math.min(...xs) / m.bin) * m.bin;
+    const hi = Math.ceil(Math.max(...xs) / m.bin) * m.bin;
+    const x = linear(lo, hi, M.left, W - M.right);
+    const y = linear(REL_CLAMP[0], REL_CLAMP[1], H - M.bottom, M.top);
+    // Median per band of `bin` degrees. A band needs BIN_MIN runs: with 3, a
+    // one-year range drew a zigzag through single outliers.
+    const bins = [];
+    for (let b = lo; b < hi; b += m.bin) {
+      const inBin = pts.filter((r) => r[metric] >= b && r[metric] < b + m.bin);
+      if (inBin.length >= BIN_MIN)
+        bins.push({ x: b + m.bin / 2, v: median(inBin.map((r) => r.rel)), n: inBin.length });
+    }
+    const xt = [];
+    for (let v = lo; v <= hi; v += m.bin * (hi - lo > m.bin * 10 ? 2 : 1)) xt.push(v);
+    return { pts, x, y, bins, xt };
+  }, [runs, metric]);
+
+  const onMove = useCallback(
+    (e) => {
+      const svg = svgRef.current;
+      if (!svg || !geo) return;
+      const box = svg.getBoundingClientRect();
+      const px = ((e.clientX - box.left) / box.width) * W;
+      const py = ((e.clientY - box.top) / box.height) * H;
+      const clamp = (v) => Math.max(REL_CLAMP[0], Math.min(REL_CLAMP[1], v));
+      let best = null;
+      let bd = Infinity;
+      geo.pts.forEach((r, i) => {
+        const d = Math.hypot(geo.x(r[metric]) - px, geo.y(clamp(r.rel)) - py);
+        if (d < bd) {
+          bd = d;
+          best = i;
+        }
+      });
+      setHover(bd < 18 ? best : null);
+    },
+    [geo, metric]
+  );
+
+  const noEf = runs.filter((r) => r.rel === null).length;
+
+  return (
+    <figure className="chart">
+      <figcaption className="chart-head">
+        <h3>Heat and efficiency</h3>
+        <p>
+          Each dot is a steady outdoor run of 30+ minutes. Its height is how its
+          efficiency (speed per heartbeat) compares with your median over the
+          surrounding 12 months, so getting fitter over the years doesn't count
+          as cool weather. Across all {heat.n} such runs (every year, whatever the
+          range above), efficiency moves{" "}
+          <strong>{heat.slope === null ? "—" : `${heat.slope > 0 ? "+" : ""}${fmt(heat.slope, 1)}%`}</strong>{" "}
+          per +10°F of dew point. {noEf} shorter, unsteady or HR-less runs aren't
+          plotted.
+        </p>
+      </figcaption>
+
+      <div className="controls" style={{ marginBottom: 12 }}>
+        <div className="seg" role="group" aria-label="Heat measure">
+          {HEAT_METRICS.map((x) => (
+            <button
+              key={x.key}
+              className={metric === x.key ? "on" : ""}
+              aria-pressed={metric === x.key}
+              onClick={() => {
+                setMetric(x.key);
+                setHover(null);
+              }}
+            >
+              {x.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="legend">
+        <span className="legend-item">
+          <svg className="glyph" width="12" height="12" aria-hidden="true">
+            <circle cx="6" cy="6" r="4" fill="var(--series-1)" />
+          </svg>
+          Steady run ({geo ? geo.pts.length : 0})
+        </span>
+        <span className="legend-item">
+          <span className="swatch" style={{ background: "var(--series-2)", height: 3 }} />
+          Median per {m.bin}° band ({BIN_MIN}+ runs)
+        </span>
+      </div>
+
+      {!geo ? (
+        <p className="empty">No steady runs with weather in this range.</p>
+      ) : (
+        <div className="svg-wrap" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+          <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Efficiency against ${m.label.toLowerCase()} per run`}>
+            {[-20, -10, 0, 10, 20].map((v) => (
+              <g key={v}>
+                <line x1={M.left} x2={W - M.right} y1={geo.y(v)} y2={geo.y(v)} className={v === 0 ? "axis" : "grid"} />
+                <text x={M.left - 8} y={geo.y(v)} className="tick" textAnchor="end" dy="0.32em">
+                  {v > 0 ? "+" : ""}
+                  {v}%
+                </text>
+              </g>
+            ))}
+            <text x={W - M.right + 8} y={geo.y(0)} className="end-label" dy="0.32em">
+              your norm
+            </text>
+            {geo.xt.map((v, k) => (
+              <text
+                key={v}
+                x={geo.x(v)}
+                y={H - 14}
+                className="tick"
+                textAnchor={k === 0 ? "start" : k === geo.xt.length - 1 ? "end" : "middle"}
+              >
+                {v}
+                {unit}
+              </text>
+            ))}
+            <text x={W - M.right} y={H - 1} className="tick" textAnchor="end">
+              {m.label} →
+            </text>
+            {geo.pts.map((r, i) => (
+              <circle
+                key={r.uid}
+                cx={geo.x(r[metric])}
+                cy={geo.y(Math.max(REL_CLAMP[0], Math.min(REL_CLAMP[1], r.rel)))}
+                r={hover === i ? 5.5 : 4}
+                fill="var(--series-1)"
+                stroke="var(--surface-1)"
+                strokeWidth="1.5"
+                opacity={hover === null || hover === i ? 0.85 : 0.4}
+              />
+            ))}
+            {geo.bins.length > 1 && (
+              <path
+                d={geo.bins.map((b, k) => `${k ? "L" : "M"}${geo.x(b.x).toFixed(1)},${geo.y(b.v).toFixed(1)}`).join(" ")}
+                fill="none"
+                stroke="var(--series-2)"
+                strokeWidth="2"
+                strokeLinejoin="round"
+              />
+            )}
+            {geo.bins.map((b) => (
+              <circle key={b.x} cx={geo.x(b.x)} cy={geo.y(b.v)} r="4" fill="var(--series-2)" stroke="var(--surface-1)" strokeWidth="2" />
+            ))}
+          </svg>
+          {hover !== null && (() => {
+            const r = geo.pts[hover];
+            const left = geo.x(r[metric]);
+            return (
+              <div
+                className="tooltip"
+                style={{
+                  left: `${(left / W) * 100}%`,
+                  transform: left > W * 0.6 ? "translate(-104%, 0)" : "translate(4%, 0)",
+                }}
+              >
+                <div className="tt-date">{r.date}</div>
+                <div className="tt-row">
+                  <span className="tt-label">{r.name}</span>
+                </div>
+                <div className="tt-row">
+                  <span className="tt-label">Efficiency vs norm</span>
+                  <span className="tt-val">
+                    {r.rel > 0 ? "+" : ""}
+                    {fmt(r.rel, 1)}%
+                  </span>
+                </div>
+                <div className="tt-row tt-sep">
+                  <span className="tt-label">Temperature</span>
+                  <span className="tt-val">{fmt(r.temp, 0)}{heat.temp_unit}</span>
+                </div>
+                <div className="tt-row">
+                  <span className="tt-label">Dew point</span>
+                  <span className="tt-val">{fmt(r.dew, 0)}{heat.temp_unit}</span>
+                </div>
+                <div className="tt-row">
+                  <span className="tt-label">Wet bulb</span>
+                  <span className="tt-val">{fmt(r.wet_bulb, 0)}{heat.temp_unit}</span>
+                </div>
+                <div className="tt-row">
+                  <span className="tt-label">Humidity</span>
+                  <span className="tt-val">{fmt(r.rh, 0)}%</span>
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+      )}
+      <p className="hover-note">
+        Values beyond ±20% are pinned to the panel edge; the tooltip shows the
+        true figure.
+      </p>
+    </figure>
+  );
+}
+
+function HeatBands({ heat }) {
+  return (
+    <div className="table-wrap">
+      <table>
+        <caption>
+          Runners' dew-point bands (°F, the scale the guidance is published on).
+          All years, whatever the range above. "Efficiency vs norm" is the median
+          over the band's steady runs and needs at least 3. Bands with few steady
+          runs are noisy, so read the slope above first.
+        </caption>
+        <thead>
+          <tr>
+            <th>Dew point</th>
+            <th>Feels</th>
+            <th className="num">Runs</th>
+            <th className="num">Median temp ({heat.temp_unit})</th>
+            <th className="num">Steady runs</th>
+            <th className="num">Efficiency vs norm</th>
+          </tr>
+        </thead>
+        <tbody>
+          {heat.bands.map((b) => (
+            <tr key={b.label}>
+              <td>{b.label}</td>
+              <td>{b.feel}</td>
+              <td className="num">{b.runs}</td>
+              <td className="num">{fmt(b.temp, 0)}</td>
+              <td className="num">{b.with_ef}</td>
+              <td className="num">
+                {b.ef_vs_baseline_pct === null
+                  ? "—"
+                  : `${b.ef_vs_baseline_pct > 0 ? "+" : ""}${fmt(b.ef_vs_baseline_pct, 1)}%`}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+// Fixed slot order: dew point first, then air temperature.
+const WX_SERIES = [
+  { key: "dew", label: "Dew point", slot: 1 },
+  { key: "temp", label: "Temperature", slot: 2 },
+];
+
+function ConditionsChart({ runs, heat }) {
+  const [hover, setHover] = useState(null);
+  const svgRef = useRef(null);
+  const W = 960;
+  const H = 260;
+  const M = { top: 14, right: 72, bottom: 26, left: 48 };
+
+  const geo = useMemo(() => {
+    if (!runs.length) return null;
+    const t = runs.map((r) => new Date(r.date + "T00:00:00").getTime());
+    const t0 = Math.min(...t);
+    const t1 = Math.max(...t);
+    const pad = (t1 - t0) * 0.01 || 86400000;
+    const x = linear(t0 - pad, t1 + pad, M.left, W - M.right);
+    const vals = runs.flatMap((r) => [r.temp, r.dew]).filter((v) => v !== null);
+    const step = 10;
+    const lo = Math.floor(Math.min(...vals) / step) * step;
+    const hi = Math.ceil(Math.max(...vals) / step) * step;
+    const y = linear(lo, hi, H - M.bottom, M.top);
+    const yt = [];
+    for (let v = lo; v <= hi; v += step * (hi - lo > 80 ? 2 : 1)) yt.push(v);
+    const xt = tickIndices(6, 6).map((j) => t0 + ((t1 - t0) * j) / 5);
+    return { t, x, y, yt, xt };
+  }, [runs]);
+
+  const onMove = useCallback(
+    (e) => {
+      const svg = svgRef.current;
+      if (!svg || !geo) return;
+      const box = svg.getBoundingClientRect();
+      const px = ((e.clientX - box.left) / box.width) * W;
+      let best = null;
+      let bd = Infinity;
+      geo.t.forEach((tt, i) => {
+        const d = Math.abs(geo.x(tt) - px);
+        if (d < bd) {
+          bd = d;
+          best = i;
+        }
+      });
+      setHover(bd < 16 ? best : null);
+    },
+    [geo]
+  );
+
+  const tu = heat.temp_unit;
+  return (
+    <figure className="chart">
+      <figcaption className="chart-head">
+        <h3>Conditions you ran in</h3>
+        <p>
+          Air temperature and dew point for every outdoor run, averaged over
+          samples every 15 minutes along the route. The gap between the two is how
+          dry the air was: where the dots nearly meet, sweat barely evaporates.
+        </p>
+      </figcaption>
+      <div className="legend">
+        {WX_SERIES.map((s) => (
+          <span key={s.key} className="legend-item">
+            <svg className="glyph" width="12" height="12" aria-hidden="true">
+              <circle cx="6" cy="6" r="4" fill={`var(--series-${s.slot})`} />
+            </svg>
+            {s.label}
+          </span>
+        ))}
+      </div>
+      {!geo ? (
+        <p className="empty">No outdoor runs with weather in this range.</p>
+      ) : (
+        <div className="svg-wrap" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+          <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Temperature and dew point per run over time">
+            {geo.yt.map((v) => (
+              <g key={v}>
+                <line x1={M.left} x2={W - M.right} y1={geo.y(v)} y2={geo.y(v)} className="grid" />
+                <text x={M.left - 8} y={geo.y(v)} className="tick" textAnchor="end" dy="0.32em">
+                  {v}
+                  {tu}
+                </text>
+              </g>
+            ))}
+            {hover !== null && (
+              <line x1={geo.x(geo.t[hover])} x2={geo.x(geo.t[hover])} y1={M.top} y2={H - M.bottom} className="crosshair" />
+            )}
+            {WX_SERIES.map((s) =>
+              runs.map((r, i) =>
+                r[s.key] === null ? null : (
+                  <circle
+                    key={`${s.key}-${r.uid}`}
+                    cx={geo.x(geo.t[i])}
+                    cy={geo.y(r[s.key])}
+                    r={hover === i ? 5 : 3.5}
+                    fill={`var(--series-${s.slot})`}
+                    stroke="var(--surface-1)"
+                    strokeWidth="1"
+                    opacity={hover === null || hover === i ? 0.85 : 0.35}
+                  />
+                )
+              )
+            )}
+            {geo.xt.map((tt, k) => (
+              <text
+                key={k}
+                x={geo.x(tt)}
+                y={H - 8}
+                className="tick"
+                textAnchor={k === 0 ? "start" : k === geo.xt.length - 1 ? "end" : "middle"}
+              >
+                {monthYear(new Date(tt).toISOString().slice(0, 10))}
+              </text>
+            ))}
+          </svg>
+          {hover !== null && (() => {
+            const r = runs[hover];
+            const left = geo.x(geo.t[hover]);
+            return (
+              <div
+                className="tooltip"
+                style={{
+                  left: `${(left / W) * 100}%`,
+                  transform: left > W * 0.6 ? "translate(-104%, 0)" : "translate(4%, 0)",
+                }}
+              >
+                <div className="tt-date">{r.date}</div>
+                <div className="tt-row">
+                  <span className="tt-label">{r.name}</span>
+                </div>
+                {WX_SERIES.map((s) => (
+                  <div key={s.key} className="tt-row">
+                    <span className="swatch" style={{ background: `var(--series-${s.slot})` }} />
+                    <span className="tt-label">{s.label}</span>
+                    <span className="tt-val">{fmt(r[s.key], 0)}{tu}</span>
+                  </div>
+                ))}
+                <div className="tt-row tt-sep">
+                  <span className="tt-label">Feels like</span>
+                  <span className="tt-val">{fmt(r.feels, 0)}{tu}</span>
+                </div>
+                <div className="tt-row">
+                  <span className="tt-label">Humidity</span>
+                  <span className="tt-val">{fmt(r.rh, 0)}%</span>
+                </div>
+                <div className="tt-row">
+                  <span className="tt-label">Wind</span>
+                  <span className="tt-val">{fmt(r.wind, 0)} {heat.wind_unit}</span>
+                </div>
+                {(r.rain > 0 || r.snow) && (
+                  <div className="tt-row">
+                    <span className="tt-label">{r.snow ? "Snow on the ground" : `Rain ${fmt(r.rain, 1)} mm/h`}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </div>
+      )}
+    </figure>
+  );
+}
+
 // ── Table view — the relief for sub-3:1 series and the a11y fallback ──────────
 
 function TableView({ rows, unit }) {
@@ -1083,6 +1525,7 @@ function App() {
   const rows = useMemo(() => since(D.rolling), [cutoff]);
   const fitness = useMemo(() => since(D.fitness), [cutoff]);
   const runs = useMemo(() => since(D.decoupling), [cutoff]);
+  const wx = useMemo(() => since(D.weather || []), [cutoff]);
 
   const latest = rows[rows.length - 1] || {};
   const windowTotal = rows.reduce((a, r) => a + (r.daily ?? 0), 0);
@@ -1175,6 +1618,13 @@ function App() {
         limit={D.load_model.decoupling_limit}
         warmup={D.load_model.warmup_min}
       />
+      {D.heat && (
+        <>
+          <HeatChart runs={wx} heat={D.heat} />
+          <HeatBands heat={D.heat} />
+          <ConditionsChart runs={wx} heat={D.heat} />
+        </>
+      )}
       <CoverageChart coverage={D.coverage} unit={D.unit} />
 
       <section className="sports">
