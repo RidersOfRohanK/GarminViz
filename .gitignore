@@ -5,6 +5,11 @@ tokens.json
 # data lanes (raw archives, parquet, duckdb all live under data/)
 /data/
 
+# Weather data -- already inside /data/, listed on its own so it stays out of
+# GitHub even if the rule above is ever narrowed. The raw responses carry
+# activity locations at ~100 m and the times they were there.
+/data/weather/
+
 # CSV exports for Claude -- personal fitness data, never push to GitHub.
 # Written by strava/main.py; regenerate any time with `python main.py`.
 claude_export/

@@ -13,6 +13,10 @@ from schemas.garmin_schemas import (
     laps as garmin_laps,
     records as garmin_records,
 )
+from schemas.weather_schemas import (
+    GRID_DEG as weather_grid_deg,
+    hourly as weather_hourly,
+)
 
 __all__ = [
     "strava_activities",
@@ -21,4 +25,6 @@ __all__ = [
     "garmin_sessions",
     "garmin_laps",
     "garmin_records",
+    "weather_grid_deg",
+    "weather_hourly",
 ]

@@ -55,6 +55,10 @@ GARMIN_SESSIONS = GARMIN_PARQUET / "sessions.parquet"
 GARMIN_LAPS = GARMIN_PARQUET / "laps.parquet"
 GARMIN_RECORDS_GLOB = GARMIN_PARQUET / "records" / "**" / "*.parquet"
 
+# Optional. Written by weather/fetch.py; the weather views appear only when it
+# exists, so nothing here requires the weather lane to have run.
+WEATHER_HOURLY = DATA_DIR / "weather" / "parquet" / "hourly.parquet"
+
 
 def as_sql(path: Path) -> str:
     """Render a path for embedding in DuckDB SQL (forward slashes)."""

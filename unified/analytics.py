@@ -80,8 +80,10 @@ from __future__ import annotations
 
 import argparse
 import sys
+import textwrap
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -625,6 +627,422 @@ def last_run(unit: str = "mi", hr_rest: float = DEFAULT_HR_REST) -> dict | None:
     return r
 
 
+# ── Weather ────────────────────────────────────────────────────────────────────
+
+# Runners' dew-point guidance, in °F because that is how it is published and
+# quoted: under 50 is comfortable, each 5° above slows you a little more, and
+# past 75 the pace hit is large and the risk real.
+DEW_BANDS_F = [
+    (None, 50, "< 50°F", "comfortable"),
+    (50, 55, "50–55°F", "noticeable"),
+    (55, 60, "55–60°F", "slightly hard"),
+    (60, 65, "60–65°F", "hard"),
+    (65, 70, "65–70°F", "very hard"),
+    (70, 75, "70–75°F", "extreme"),
+    (75, None, "75°F +", "dangerous"),
+]
+
+# Efficiency rises with fitness over months, so raw EF against heat mixes the
+# two: a fitter summer looks cooler than it was. Each run is compared with the
+# median EF of steady runs within ±6 months — long enough to span every season,
+# so the seasonal heat effect survives, short enough to follow fitness. A
+# 90-day window would mostly hold same-season runs and average the heat away.
+_BASELINE_WINDOW = "365D"
+_BASELINE_MIN_RUNS = 10
+
+
+def _c_to_f(c):
+    return c * 9 / 5 + 32
+
+
+def run_weather() -> pd.DataFrame:
+    """
+    Every outdoor run that has weather, with its efficiency against a baseline.
+
+    Weather comes from `activity_weather` (averaged over 15-minute samples along
+    the track). EF comes from `aerobic_decoupling`, so only runs of 30+ minutes
+    with HR streams carry it, and ``ef_vs_baseline_pct`` is set only for steady
+    ones: on interval or progression runs EF reflects the workout's structure,
+    not how the conditions treated you.
+
+    Returns an empty frame when the weather lane has not been run.
+
+    Returns
+    -------
+    pd.DataFrame
+        activity_uid, activity_date, name, distance_m, moving_sec, avg_hr,
+        temperature_c, dew_point_c, dew_point_max_c, wet_bulb_c,
+        apparent_temperature_c, relative_humidity_pct, wind_speed_ms,
+        rain_max_mm, snow_depth_m, sunshine_fraction, weather_code,
+        temperature_f, dew_point_f, wet_bulb_f, heat_sum_f, ef, steady,
+        ef_baseline, ef_vs_baseline_pct.
+    """
+    views = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+    if "activity_weather" not in views:
+        return pd.DataFrame()
+
+    df = conn.execute("""
+        SELECT a.activity_uid, a.activity_date, a.name, a.distance_m,
+               a.moving_sec, a.avg_hr,
+               w.temperature_c, w.dew_point_c, w.dew_point_max_c, w.wet_bulb_c,
+               w.apparent_temperature_c, w.relative_humidity_pct,
+               w.wind_speed_ms, w.rain_max_mm, w.snow_depth_m,
+               w.sunshine_fraction, w.weather_code
+        FROM   activities_unified_clean a
+        JOIN   activity_weather w USING (activity_uid)
+        WHERE  a.sport_canonical = 'running'
+        ORDER BY a.activity_date, a.activity_uid
+    """).df()
+
+    dec = aerobic_decoupling()[["activity_uid", "ef", "steady"]]
+    df = df.merge(dec, on="activity_uid", how="left")
+
+    for c in ("temperature", "dew_point", "wet_bulb"):
+        df[f"{c}_f"] = _c_to_f(df[f"{c}_c"])
+    # The runner's rule of thumb: temperature + dew point in °F. Under ~100 has
+    # no effect; past ~150 pace suffers clearly; past ~180 is hard to run in.
+    df["heat_sum_f"] = df["temperature_f"] + df["dew_point_f"]
+
+    steady = df[df["ef"].notna() & df["steady"].eq(True)].copy()
+    steady["d"] = pd.to_datetime(steady["activity_date"])
+    base = (
+        steady.set_index("d")["ef"]
+        .rolling(_BASELINE_WINDOW, center=True, min_periods=_BASELINE_MIN_RUNS)
+        .median()
+    )
+    steady["ef_baseline"] = base.to_numpy()
+    df = df.merge(
+        steady[["activity_uid", "ef_baseline"]], on="activity_uid", how="left"
+    )
+    df["ef_vs_baseline_pct"] = (df["ef"] / df["ef_baseline"] - 1) * 100
+    return df
+
+
+def heat_effect(df: pd.DataFrame | None = None) -> dict:
+    """
+    How efficiency moves with dew point: a least-squares slope of EF-vs-baseline
+    against dew point, as % per 10 °F, plus the per-band medians.
+    """
+    df = run_weather() if df is None else df
+    fit = df.dropna(subset=["ef_vs_baseline_pct", "dew_point_f"])
+    slope = None
+    if len(fit) >= 20:
+        slope = float(np.polyfit(fit["dew_point_f"], fit["ef_vs_baseline_pct"], 1)[0])
+
+    bands = []
+    for lo, hi, label, feel in DEW_BANDS_F:
+        m = pd.Series(True, index=df.index)
+        if lo is not None:
+            m &= df["dew_point_f"] >= lo
+        if hi is not None:
+            m &= df["dew_point_f"] < hi
+        sub = df[m]
+        rel = sub["ef_vs_baseline_pct"].dropna()
+        bands.append(
+            {
+                "label": label,
+                "feel": feel,
+                "lo": lo,
+                "hi": hi,
+                "runs": int(len(sub)),
+                "with_ef": int(len(rel)),
+                "temperature_f": float(sub["temperature_f"].median())
+                if len(sub)
+                else None,
+                "ef_vs_baseline_pct": float(rel.median()) if len(rel) >= 3 else None,
+            }
+        )
+    return {
+        "slope_pct_per_10f": None if slope is None else slope * 10,
+        "bands": bands,
+        "n": len(fit),
+    }
+
+
+# ── Wind ───────────────────────────────────────────────────────────────────────
+#
+# Two things live here and they must not be confused:
+#
+#   run_wind()   a PHYSICS ESTIMATE of what the wind cost each run, from the
+#                reanalysis wind and your heading second by second.
+#   wind_check() what YOUR DATA says, measured the same way hills and fatigue
+#                are measured. On this archive it does not confirm the estimate:
+#                the reanalysis wind is hourly, 10 m up and averaged over ~9 km,
+#                so it misses street-level shelter, and noise in the input pulls
+#                a measured effect toward zero. Hills, measured from the watch's
+#                own altitude, come through clearly by the same method.
+#
+# The estimate is shown anyway, labelled, with the check beside it.
+
+# Wind at runner height. Reanalysis wind is at 10 m; the logarithmic wind
+# profile over open ground (roughness 0.03 m) puts it at ln(1.5/0.03)/ln(10/0.03)
+# = 0.67 of that at 1.5 m. Suburban shelter would be nearer 0.4, so this is the
+# generous end — the estimate errs towards more wind, not less.
+RUNNER_HEIGHT_FACTOR = 0.67
+
+# Metabolic cost of running on the flat in still air, J/kg/m (Minetti 2002).
+COST_OF_RUNNING = 3.8
+# Air resistance, J/kg/m per (m/s)² of air speed. Calibrated to Pugh (1971):
+# at 5 m/s in still air, overcoming air resistance is 7.8% of the energy cost,
+# so k·25 = 0.078/0.922 × 3.8. Per kilogram, so no body weight is needed.
+AIR_K = 0.078 / 0.922 * COST_OF_RUNNING / 25
+
+# A stretch counts as into or with the wind past this runner-height component.
+_WIND_FELT_MS = 0.5
+
+
+def heading_deg(lat1, lon1, lat2, lon2):
+    """Initial great-circle bearing from point 1 to point 2, degrees from north."""
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    dl = np.radians(np.asarray(lon2) - np.asarray(lon1))
+    x = np.sin(dl) * np.cos(p2)
+    y = np.cos(p1) * np.sin(p2) - np.sin(p1) * np.cos(p2) * np.cos(dl)
+    return (np.degrees(np.arctan2(x, y)) + 360) % 360
+
+
+def wind_components(speed, wind_from_deg, heading):
+    """
+    (headwind, crosswind) for a runner on `heading` in wind blowing FROM
+    `wind_from_deg`. Headwind is positive into the wind, negative with it;
+    crosswind is unsigned.
+    """
+    rel = np.radians(np.asarray(wind_from_deg) - np.asarray(heading))
+    return speed * np.cos(rel), np.abs(speed * np.sin(rel))
+
+
+def still_air_speed(v, headwind):
+    """
+    The still-air speed costing the same metabolic power as running at `v` m/s
+    into `headwind` m/s of air (negative is a tailwind).
+
+    Power is speed × cost per metre, and air resistance acts on the air speed
+    v + w: P = v · (Cr + k·(v+w)·|v+w|). Solve u · (Cr + k·u²) = P for u. The
+    cubic is monotonic, so Newton from u = v converges in a few steps. A
+    headwind costs more than the same tailwind gives back, because the drag
+    term is quadratic — the asymmetry Pugh measured.
+    """
+    v = np.asarray(v, dtype=float)
+    air = v + np.asarray(headwind, dtype=float)
+    p = v * (COST_OF_RUNNING + AIR_K * air * np.abs(air))
+    u = v.copy()
+    for _ in range(8):
+        f = u * (COST_OF_RUNNING + AIR_K * u * u) - p
+        u = u - f / (COST_OF_RUNNING + 3 * AIR_K * u * u)
+    return u
+
+
+def _wind_seconds() -> pd.DataFrame:
+    """
+    Every moving second of every outdoor run with weather: speed, HR, altitude,
+    heading, and the wind from the most recent 15-minute weather sample.
+
+    Heading is taken over 5 records, not 1: at 1 Hz, GPS jitter swings the
+    point-to-point bearing wildly. Samples below 1 m/s are stops; above 8 m/s,
+    GPS spikes.
+    """
+    views = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+    if "activity_weather_samples" not in views:
+        return pd.DataFrame()
+    df = conn.execute(f"""
+        WITH runs AS (
+            SELECT a.activity_uid FROM activities_unified a
+            SEMI JOIN activity_weather w ON w.activity_uid = a.activity_uid
+            WHERE a.sport_canonical = 'running'
+        ),
+        p AS (
+            SELECT st.activity_uid, st.t_offset_sec::DOUBLE AS t, st.lat, st.lon,
+                   st.distance, st.heart_rate, st.altitude
+            FROM   streams_unified st
+            SEMI JOIN runs ON runs.activity_uid = st.activity_uid
+            WHERE  st.lat IS NOT NULL
+        ),
+        s AS (
+            SELECT *,
+                   LEAST(lead(t) OVER w - t, 10)     AS dt,
+                   lead(distance) OVER w - distance  AS dd,
+                   lead(lat, 5) OVER w AS lat5, lead(lon, 5) OVER w AS lon5
+            FROM p WINDOW w AS (PARTITION BY activity_uid ORDER BY t)
+        ),
+        m AS (
+            SELECT * FROM s
+            WHERE dt > 0 AND dd / dt BETWEEN {_MOVING_MS} AND 8 AND lat5 IS NOT NULL
+        )
+        SELECT m.activity_uid, m.t, m.dt, m.dd, m.heart_rate, m.altitude,
+               m.lat, m.lon, m.lat5, m.lon5,
+               w.wind_speed_ms, w.wind_direction_deg
+        FROM m ASOF JOIN activity_weather_samples w
+          ON w.activity_uid = m.activity_uid AND m.t >= w.t_offset_sec
+    """).df()
+    df["v"] = df["dd"] / df["dt"]
+    df["heading"] = heading_deg(df["lat"], df["lon"], df["lat5"], df["lon5"])
+    head, cross = wind_components(
+        df["wind_speed_ms"] * RUNNER_HEIGHT_FACTOR,
+        df["wind_direction_deg"],
+        df["heading"],
+    )
+    df["headwind"], df["crosswind"] = head, cross
+    df["u"] = still_air_speed(df["v"], df["headwind"])
+    return df
+
+
+def run_wind(secs: pd.DataFrame | None = None) -> pd.DataFrame:
+    """
+    Per run: the wind it was run in and the PHYSICS ESTIMATE of its cost.
+
+    All wind figures are at runner height. ``still_air_speed_ms`` is the
+    time-weighted still-air equivalent, so ``speed - still_air`` is what the
+    model says the wind took (negative: a net tailwind gave it). See
+    `wind_check` for whether your data bears that out.
+
+    Returns
+    -------
+    pd.DataFrame
+        activity_uid, activity_date, name, moving_sec, wind_speed_ms,
+        headwind_ms, crosswind_ms, into_wind_share, with_wind_share,
+        speed_ms, still_air_speed_ms.
+    """
+    secs = _wind_seconds() if secs is None else secs
+    if secs.empty:
+        return pd.DataFrame()
+    s = secs.assign(
+        w_dt=secs["wind_speed_ms"] * RUNNER_HEIGHT_FACTOR * secs["dt"],
+        h_dt=secs["headwind"] * secs["dt"],
+        c_dt=secs["crosswind"] * secs["dt"],
+        u_dt=secs["u"] * secs["dt"],
+        into=(secs["headwind"] > _WIND_FELT_MS) * secs["dt"],
+        with_=(secs["headwind"] < -_WIND_FELT_MS) * secs["dt"],
+    )
+    g = s.groupby("activity_uid").agg(
+        secs=("dt", "sum"),
+        dist=("dd", "sum"),
+        w_dt=("w_dt", "sum"),
+        h_dt=("h_dt", "sum"),
+        c_dt=("c_dt", "sum"),
+        u_dt=("u_dt", "sum"),
+        into=("into", "sum"),
+        with_=("with_", "sum"),
+    )
+    out = pd.DataFrame(
+        {
+            "moving_sec": g["secs"],
+            "wind_speed_ms": g["w_dt"] / g["secs"],
+            "headwind_ms": g["h_dt"] / g["secs"],
+            "crosswind_ms": g["c_dt"] / g["secs"],
+            "into_wind_share": g["into"] / g["secs"],
+            "with_wind_share": g["with_"] / g["secs"],
+            "speed_ms": g["dist"] / g["secs"],
+            "still_air_speed_ms": g["u_dt"] / g["secs"],
+        }
+    ).reset_index()
+    names = conn.execute("""
+        SELECT activity_uid, activity_date, name FROM activities_unified_clean
+    """).df()
+    return names.merge(out, on="activity_uid").sort_values("activity_date")
+
+
+def wind_check(secs: pd.DataFrame | None = None, seed: int = 0) -> dict:
+    """
+    Does your data show the wind? Two tests, both with bootstrap intervals.
+
+    Minute level. Steady outdoor runs are cut into 60 s stretches (warm-up
+    dropped). Each stretch's EF relative to its run's median is regressed on
+    its headwind, grade and position in the run, within runs (each variable
+    demeaned per run), so a run's overall conditions cancel out. Grade and
+    position are there because they correlate with headwind on a fixed route —
+    without position, headwind looked *helpful*, because out-and-backs tend to
+    start into the wind while fresh. The interval resamples whole runs, since
+    stretches within one run are not independent.
+
+    Run level. EF vs the 12-month norm (see `run_weather`) regressed on mean
+    wind speed and dew point.
+
+    ``model_pct_per_ms`` is what `still_air_speed` predicts for the minute-level
+    slope at the median speed, for comparison. All per-m/s figures are per m/s
+    of 10 m wind, the scale the reanalysis reports.
+    """
+    secs = _wind_seconds() if secs is None else secs
+    if secs.empty:
+        return {}
+    rng = np.random.default_rng(seed)
+    dec = aerobic_decoupling()
+    steady = set(dec.loc[dec["steady"] & ~dec["indoor"], "activity_uid"])
+
+    d = secs[secs["activity_uid"].isin(steady) & secs["heart_rate"].between(60, 230)]
+    d = d.assign(
+        chunk=(d["t"] // 60).astype(int),
+        hrdt=d["heart_rate"] * d["dt"],
+        hdt=d["headwind"] / RUNNER_HEIGHT_FACTOR * d["dt"],
+    )
+    c = d.groupby(["activity_uid", "chunk"]).agg(
+        secs=("dt", "sum"),
+        dist=("dd", "sum"),
+        hrdt=("hrdt", "sum"),
+        hdt=("hdt", "sum"),
+        alt0=("altitude", "first"),
+        alt1=("altitude", "last"),
+        t=("t", "mean"),
+    )
+    c = c.reset_index()
+    c = c[(c["secs"] >= 45) & (c["chunk"] >= _WARMUP_SEC // 60)].copy()
+    c["v"] = c["dist"] / c["secs"]
+    c["ef"] = c["v"] * 60 / (c["hrdt"] / c["secs"])
+    c["head10"] = c["hdt"] / c["secs"]
+    c["grade"] = ((c["alt1"] - c["alt0"]) / c["dist"]).clip(-0.15, 0.15)
+    by = c.groupby("activity_uid")
+    c["rel"] = c["ef"] / by["ef"].transform("median") - 1
+    c["tfrac"] = c["t"] / by["t"].transform("max")
+    c = c.dropna(subset=["rel", "head10", "grade", "tfrac"])
+
+    cols = ["head10", "grade", "tfrac"]
+    X = (c[cols] - c.groupby("activity_uid")[cols].transform("mean")).to_numpy()
+    y = (c["rel"] - c.groupby("activity_uid")["rel"].transform("mean")).to_numpy()
+    beta = np.linalg.lstsq(X, y, rcond=None)[0]
+    runs = c["activity_uid"].to_numpy()
+    uniq = np.unique(runs)
+    rows_of = {u: np.flatnonzero(runs == u) for u in uniq}
+    boot = []
+    for _ in range(400):
+        pick = np.concatenate([rows_of[u] for u in rng.choice(uniq, len(uniq))])
+        boot.append(np.linalg.lstsq(X[pick], y[pick], rcond=None)[0])
+    lo, hi = np.percentile(np.array(boot), [2.5, 97.5], axis=0)
+
+    # Into a headwind the same effort buys a slower speed: running at v into
+    # the wind costs what still-air speed u > v would, so EF falls by about
+    # (u - v) / v at equal heart rate.
+    v = float(c["v"].median()) if len(c) else 3.0
+    model = float(-(still_air_speed(v, RUNNER_HEIGHT_FACTOR) - v) / v * 100)
+
+    rw = run_weather().dropna(subset=["ef_vs_baseline_pct"])
+    run_level = None
+    if len(rw) >= 20:
+        A = np.column_stack([rw["wind_speed_ms"], rw["dew_point_f"], np.ones(len(rw))])
+        yy = rw["ef_vs_baseline_pct"].to_numpy()
+        b = np.linalg.lstsq(A, yy, rcond=None)[0]
+        rb = []
+        for _ in range(2000):
+            i = rng.integers(0, len(rw), len(rw))
+            rb.append(np.linalg.lstsq(A[i], yy[i], rcond=None)[0][0])
+        run_level = {
+            "runs": int(len(rw)),
+            "pct_per_ms": float(b[0]),
+            "ci": [float(x) for x in np.percentile(rb, [2.5, 97.5])],
+        }
+
+    return {
+        "stretches": int(len(c)),
+        "runs": int(len(uniq)),
+        "headwind_pct_per_ms": float(beta[0] * 100),
+        "headwind_ci": [float(lo[0] * 100), float(hi[0] * 100)],
+        # per 1% of grade, so the figure reads like the headwind one
+        "grade_pct_per_pct": float(beta[1]),
+        "grade_ci": [float(lo[1]), float(hi[1])],
+        "fatigue_pct": float(beta[2] * 100),
+        "model_pct_per_ms": model,
+        "run_level": run_level,
+        "height_factor": RUNNER_HEIGHT_FACTOR,
+    }
+
+
 # ── Pretty printers ────────────────────────────────────────────────────────────
 
 _HEAD = f"  {'Date':<12} {'Daily':>9} {'7 day':>9} {'28 day':>9} {'90 day':>9}"
@@ -823,6 +1241,130 @@ def print_last_run(unit: str = "mi", hr_rest: float = DEFAULT_HR_REST) -> None:
     print(f"  Form       CTL {f(r['ctl'])} · ATL {f(r['atl'])} · TSB {f(r['tsb'])}\n")
 
 
+def print_weather() -> None:
+    """Efficiency against dew point, per runners' dew-point band."""
+    df = run_weather()
+    if df.empty:
+        print("No weather yet — run `python weather/fetch.py` first.")
+        return
+    h = heat_effect(df)
+    print("\n── Running in the heat ────────────────────────────────────")
+    print(
+        f"  {len(df)} outdoor runs with weather · {h['n']} steady runs of 30+ min\n"
+        f"  carry EF, compared with the median of steady runs within ±6 months"
+    )
+    if h["slope_pct_per_10f"] is not None:
+        print(
+            f"  Efficiency moves {h['slope_pct_per_10f']:+.1f}% per +10°F of dew point"
+        )
+    print(
+        f"\n  {'Dew point':<10} {'Feels':<14} {'Runs':>5} {'Med °F':>7}"
+        f" {'Steady':>7} {'EF vs base':>11}"
+    )
+    print("  " + "─" * 59)
+    for b in h["bands"]:
+        t = "—" if b["temperature_f"] is None else f"{b['temperature_f']:.0f}"
+        e = (
+            "—"
+            if b["ef_vs_baseline_pct"] is None
+            else f"{b['ef_vs_baseline_pct']:+.1f}%"
+        )
+        print(
+            f"  {b['label']:<10} {b['feel']:<14} {b['runs']:>5} {t:>7}"
+            f" {b['with_ef']:>7} {e:>11}"
+        )
+    print(
+        "\n  Med °F is the median air temperature in the band. 'EF vs base' is the\n"
+        "  median over the band's steady runs (3+ needed; — means too few). Bands\n"
+        "  with few steady runs are noisy — read the slope above first.\n"
+    )
+
+
+def _pace(speed_ms: float, unit: str) -> float:
+    """Minutes per unit for a speed in m/s."""
+    return _UNITS[unit] / speed_ms / 60
+
+
+def wind_cost_sec(rw: pd.DataFrame, unit: str) -> pd.Series:
+    """
+    Seconds per unit the model says the wind took from each run: actual pace
+    minus the still-air pace costing the same effort. Positive means the wind
+    cost time, negative that a net tailwind gave it.
+    """
+    return (_pace(rw["speed_ms"], unit) - _pace(rw["still_air_speed_ms"], unit)) * 60
+
+
+def wind_verdict(ch: dict) -> str:
+    """One sentence on whether the minute-level check backs the model."""
+    lo, hi = ch["headwind_ci"]
+    model = ch["model_pct_per_ms"]
+    if hi < 0 and lo <= model <= hi:
+        return (
+            "Your data confirms a headwind cost of about the size the model predicts."
+        )
+    if hi < 0:
+        return "Your data shows a headwind cost, but not the size the model predicts."
+    excluded = not (lo <= model <= hi)
+    return (
+        "Your data does not confirm the model"
+        + (", and rules out an effect as large as it predicts" if excluded else "")
+        + ". The reanalysis wind is hourly, 10 m up and ~9 km wide, so street-level"
+        " shelter is invisible to it — treat the estimate as an upper bound."
+    )
+
+
+def print_wind(unit: str = "mi", tail: int = 15) -> None:
+    """The physics estimate per run, then what the data says about it."""
+    secs = _wind_seconds()
+    if secs.empty:
+        print("No weather yet — run `python weather/fetch.py` first.")
+        return
+    rw = run_wind(secs)
+    rw["effect"] = wind_cost_sec(rw, unit)
+    print("\n── Wind: physics estimate ─────────────────────────────────")
+    print(
+        f"  {len(rw)} outdoor runs · wind at runner height (×{RUNNER_HEIGHT_FACTOR} of 10 m)\n"
+        f"  Cost = seconds per {unit} the model says the wind took; negative = it gave"
+    )
+    print(f"\n  {'Date':<12} {'Wind':>5} {'Head':>6} {'Into':>5} {'Cost':>6}  Run")
+    print("  " + "─" * 58)
+    for _, r in rw.sort_values("effect", key=abs).tail(tail).iterrows():
+        print(
+            f"  {str(r['activity_date'])[:10]:<12} {r['wind_speed_ms']:>5.1f}"
+            f" {r['headwind_ms']:>+6.1f} {r['into_wind_share'] * 100:>4.0f}%"
+            f" {r['effect']:>+5.0f}s  {(r['name'] or '(unnamed)')[:24]}"
+        )
+    print(
+        f"\n  Median cost {rw['effect'].median():+.1f}s/{unit}; "
+        f"{(rw['effect'] > 5).sum()} runs cost more than 5 s/{unit}."
+    )
+
+    ch = wind_check(secs)
+    print("\n── Wind: what your data says ──────────────────────────────")
+    lo, hi = ch["headwind_ci"]
+    print(
+        f"  Minute level ({ch['stretches']:,} stretches, {ch['runs']} steady runs):\n"
+        f"    headwind  {ch['headwind_pct_per_ms']:+.2f}% EF per m/s  (95% {lo:+.2f} .. {hi:+.2f})\n"
+        f"    model     {ch['model_pct_per_ms']:+.2f}% EF per m/s\n"
+        f"    grade     {ch['grade_pct_per_pct']:+.2f}% EF per 1% grade  (the method's control)\n"
+        f"    fatigue   {ch['fatigue_pct']:+.1f}% EF start to finish"
+    )
+    if ch["run_level"]:
+        r = ch["run_level"]
+        print(
+            f"  Run level ({r['runs']} steady runs, controlling for dew point):\n"
+            f"    wind      {r['pct_per_ms']:+.2f}% EF vs norm per m/s"
+            f"  (95% {r['ci'][0]:+.2f} .. {r['ci'][1]:+.2f})"
+        )
+    print(
+        "\n"
+        + textwrap.fill(
+            wind_verdict(ch), 72, initial_indent="  ", subsequent_indent="  "
+        )
+        + "\n"
+    )
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 
@@ -931,6 +1473,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--last-run", action="store_true", help="Most recent run")
     parser.add_argument(
+        "--weather", action="store_true", help="Efficiency against dew point"
+    )
+    parser.add_argument(
+        "--wind", action="store_true", help="Wind cost estimate and its data check"
+    )
+    parser.add_argument(
         "--hr-rest",
         type=float,
         default=DEFAULT_HR_REST,
@@ -948,6 +1496,12 @@ if __name__ == "__main__":
         sys.exit(0)
     if args.last_run:
         print_last_run(args.unit, args.hr_rest)
+        sys.exit(0)
+    if args.weather:
+        print_weather()
+        sys.exit(0)
+    if args.wind:
+        print_wind(args.unit, args.tail)
         sys.exit(0)
 
     if args.compare:

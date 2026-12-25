@@ -141,6 +141,9 @@ def collect(
         for _, r in dec.iterrows()
     ]
 
+    weather, heat, wx_by_uid = _weather(unit)
+    wind, wind_by_uid = _wind(unit)
+
     lr = analytics.last_run(unit, hr_rest)
     last = None
     if lr is not None:
@@ -161,6 +164,8 @@ def collect(
             "ctl": _num(lr["ctl"]),
             "atl": _num(lr["atl"]),
             "tsb": _num(lr["tsb"]),
+            "weather": wx_by_uid.get(int(lr["activity_uid"])),
+            "wind": wind_by_uid.get(int(lr["activity_uid"])),
         }
 
     return {
@@ -171,6 +176,9 @@ def collect(
         "sports": sports_out,
         "fitness": fitness,
         "decoupling": decoupling,
+        "weather": weather,
+        "heat": heat,
+        "wind": wind,
         "last_run": last,
         "load_model": {
             "hr_rest": hr_rest,
@@ -189,6 +197,129 @@ def collect(
             "garmin_only_activities": garmin_only_acts,
         },
     }
+
+
+def _weather(unit: str) -> tuple[list[dict], dict | None, dict[int, dict]]:
+    """
+    Per-run weather in display units, the heat summary, and the same rows keyed
+    by activity_uid for the last-run card.
+
+    Miles means °F and mph, km means °C and km/h. Dew-point bands and the
+    temperature + dew point sum stay in °F whatever the unit: that is the scale
+    the guidance is published on, and converting the thresholds would only
+    produce odd-looking numbers.
+    """
+    df = analytics.run_weather()
+    if df.empty:
+        return [], None, {}
+    imperial = unit == "mi"
+
+    def temp(c):
+        return analytics._c_to_f(c) if imperial else c
+
+    def wind(ms):
+        return ms * (2.23694 if imperial else 3.6)
+
+    rows = []
+    for _, r in df.iterrows():
+        rows.append(
+            {
+                "uid": int(r["activity_uid"]),
+                "date": str(r["activity_date"])[:10],
+                "name": r["name"],
+                "temp": _num(temp(r["temperature_c"])),
+                "dew": _num(temp(r["dew_point_c"])),
+                "wet_bulb": _num(temp(r["wet_bulb_c"])),
+                "feels": _num(temp(r["apparent_temperature_c"])),
+                "rh": _num(r["relative_humidity_pct"]),
+                "wind": _num(wind(r["wind_speed_ms"])),
+                "rain": _num(r["rain_max_mm"]),
+                "snow": bool((r["snow_depth_m"] or 0) > 0),
+                "dew_f": _num(r["dew_point_f"]),
+                "heat_sum_f": _num(r["heat_sum_f"]),
+                "ef": _num(r["ef"]),
+                "rel": _num(r["ef_vs_baseline_pct"]),
+            }
+        )
+    h = analytics.heat_effect(df)
+    heat = {
+        "slope": _num(h["slope_pct_per_10f"]),
+        "n": h["n"],
+        # Band edges stay °F (the published scale); the median temperature is
+        # converted here so the page never has to guess the unit.
+        "bands": [
+            {
+                **{k: (_num(v) if isinstance(v, float) else v) for k, v in b.items()},
+                "temp": None
+                if b["temperature_f"] is None
+                else _num(
+                    b["temperature_f"]
+                    if imperial
+                    else (b["temperature_f"] - 32) * 5 / 9
+                ),
+            }
+            for b in h["bands"]
+        ],
+        "temp_unit": "°F" if imperial else "°C",
+        "wind_unit": "mph" if imperial else "km/h",
+    }
+    return rows, heat, {r["uid"]: r for r in rows}
+
+
+def _wind(unit: str) -> tuple[dict | None, dict[int, dict]]:
+    """
+    The per-run wind-cost estimate and the data check behind it, plus the same
+    rows keyed by activity_uid for the last-run card. Wind speeds are at runner
+    height, in mph for miles and km/h for km; costs are seconds per unit.
+    """
+    secs = analytics._wind_seconds()
+    if secs.empty:
+        return None, {}
+    rw = analytics.run_wind(secs)
+    rw["cost"] = analytics.wind_cost_sec(rw, unit)
+    ws = 2.23694 if unit == "mi" else 3.6
+    rows = [
+        {
+            "uid": int(r["activity_uid"]),
+            "date": str(r["activity_date"])[:10],
+            "name": r["name"] or "(unnamed)",
+            "wind": _num(r["wind_speed_ms"] * ws),
+            "head": _num(r["headwind_ms"] * ws),
+            "cross": _num(r["crosswind_ms"] * ws),
+            "into": _num(r["into_wind_share"]),
+            "with": _num(r["with_wind_share"]),
+            "pace": _num(analytics._pace(r["speed_ms"], unit)),
+            "still_pace": _num(analytics._pace(r["still_air_speed_ms"], unit)),
+            "cost": _num(r["cost"]),
+        }
+        for _, r in rw.iterrows()
+    ]
+    ch = analytics.wind_check(secs)
+    out = {
+        "runs": rows,
+        "check": {
+            k: (
+                [_num(x) for x in v]
+                if isinstance(v, list)
+                else _num(v)
+                if isinstance(v, float)
+                else v
+            )
+            for k, v in ch.items()
+            if k != "run_level"
+        },
+        "run_level": None
+        if not ch.get("run_level")
+        else {
+            "runs": ch["run_level"]["runs"],
+            "pct_per_ms": _num(ch["run_level"]["pct_per_ms"]),
+            "ci": [_num(x) for x in ch["run_level"]["ci"]],
+        },
+        "verdict": analytics.wind_verdict(ch),
+        "median_cost": _num(rw["cost"].median()),
+        "wind_unit": "mph" if unit == "mi" else "km/h",
+    }
+    return out, {r["uid"]: r for r in rows}
 
 
 def _num(v):
