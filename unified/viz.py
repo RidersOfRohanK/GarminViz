@@ -142,6 +142,7 @@ def collect(
     ]
 
     weather, heat, wx_by_uid = _weather(unit)
+    wind, wind_by_uid = _wind(unit)
 
     lr = analytics.last_run(unit, hr_rest)
     last = None
@@ -164,6 +165,7 @@ def collect(
             "atl": _num(lr["atl"]),
             "tsb": _num(lr["tsb"]),
             "weather": wx_by_uid.get(int(lr["activity_uid"])),
+            "wind": wind_by_uid.get(int(lr["activity_uid"])),
         }
 
     return {
@@ -176,6 +178,7 @@ def collect(
         "decoupling": decoupling,
         "weather": weather,
         "heat": heat,
+        "wind": wind,
         "last_run": last,
         "load_model": {
             "hr_rest": hr_rest,
@@ -261,6 +264,62 @@ def _weather(unit: str) -> tuple[list[dict], dict | None, dict[int, dict]]:
         "wind_unit": "mph" if imperial else "km/h",
     }
     return rows, heat, {r["uid"]: r for r in rows}
+
+
+def _wind(unit: str) -> tuple[dict | None, dict[int, dict]]:
+    """
+    The per-run wind-cost estimate and the data check behind it, plus the same
+    rows keyed by activity_uid for the last-run card. Wind speeds are at runner
+    height, in mph for miles and km/h for km; costs are seconds per unit.
+    """
+    secs = analytics._wind_seconds()
+    if secs.empty:
+        return None, {}
+    rw = analytics.run_wind(secs)
+    rw["cost"] = analytics.wind_cost_sec(rw, unit)
+    ws = 2.23694 if unit == "mi" else 3.6
+    rows = [
+        {
+            "uid": int(r["activity_uid"]),
+            "date": str(r["activity_date"])[:10],
+            "name": r["name"] or "(unnamed)",
+            "wind": _num(r["wind_speed_ms"] * ws),
+            "head": _num(r["headwind_ms"] * ws),
+            "cross": _num(r["crosswind_ms"] * ws),
+            "into": _num(r["into_wind_share"]),
+            "with": _num(r["with_wind_share"]),
+            "pace": _num(analytics._pace(r["speed_ms"], unit)),
+            "still_pace": _num(analytics._pace(r["still_air_speed_ms"], unit)),
+            "cost": _num(r["cost"]),
+        }
+        for _, r in rw.iterrows()
+    ]
+    ch = analytics.wind_check(secs)
+    out = {
+        "runs": rows,
+        "check": {
+            k: (
+                [_num(x) for x in v]
+                if isinstance(v, list)
+                else _num(v)
+                if isinstance(v, float)
+                else v
+            )
+            for k, v in ch.items()
+            if k != "run_level"
+        },
+        "run_level": None
+        if not ch.get("run_level")
+        else {
+            "runs": ch["run_level"]["runs"],
+            "pct_per_ms": _num(ch["run_level"]["pct_per_ms"]),
+            "ci": [_num(x) for x in ch["run_level"]["ci"]],
+        },
+        "verdict": analytics.wind_verdict(ch),
+        "median_cost": _num(rw["cost"].median()),
+        "wind_unit": "mph" if unit == "mi" else "km/h",
+    }
+    return out, {r["uid"]: r for r in rows}
 
 
 def _num(v):

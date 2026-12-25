@@ -568,6 +568,12 @@ function LastRun({ run, unit, limit }) {
             {fmt(run.weather.wind, 0)} {D.heat.wind_unit}
             {run.weather.rain > 0 && <>, rain {fmt(run.weather.rain, 1)} mm/h</>}
             {run.weather.snow && <>, snow on the ground</>}
+            {run.wind && D.wind && (
+              <>
+                {" "}· wind estimate {run.wind.cost > 0 ? "cost" : "gave"}{" "}
+                {fmt(Math.abs(run.wind.cost), 0)} s/{unit}
+              </>
+            )}
           </p>
         )}
       </div>
@@ -1458,6 +1464,260 @@ function ConditionsChart({ runs, heat }) {
   );
 }
 
+// ── Wind ──────────────────────────────────────────────────────────────────────
+// The cost is a PHYSICS ESTIMATE (Pugh's air-resistance measurements, applied
+// second by second to your heading against the reanalysis wind). The check card
+// beside it shows what your own data says, measured the way hills are — and on
+// this archive it does not confirm the estimate. Both are always shown together.
+
+// Nearly every run sits within -10..+20 s; the handful beyond pin to the edge.
+const COST_CLAMP = [-20, 40];
+const signed = (n, d = 0) => (n === null ? "—" : `${n > 0 ? "+" : ""}${fmt(n, d)}`);
+
+function WindChart({ runs, wind, unit }) {
+  const [hover, setHover] = useState(null);
+  const svgRef = useRef(null);
+  const W = 960;
+  const H = 240;
+  const M = { top: 14, right: 72, bottom: 26, left: 48 };
+
+  const geo = useMemo(() => {
+    if (!runs.length) return null;
+    const t = runs.map((r) => new Date(r.date + "T00:00:00").getTime());
+    const t0 = Math.min(...t);
+    const t1 = Math.max(...t);
+    const pad = (t1 - t0) * 0.01 || 86400000;
+    const x = linear(t0 - pad, t1 + pad, M.left, W - M.right);
+    const y = linear(COST_CLAMP[0], COST_CLAMP[1], H - M.bottom, M.top);
+    const xt = tickIndices(6, 6).map((j) => t0 + ((t1 - t0) * j) / 5);
+    return { t, x, y, xt };
+  }, [runs]);
+
+  const onMove = useCallback(
+    (e) => {
+      const svg = svgRef.current;
+      if (!svg || !geo) return;
+      const box = svg.getBoundingClientRect();
+      const px = ((e.clientX - box.left) / box.width) * W;
+      let best = null;
+      let bd = Infinity;
+      geo.t.forEach((tt, i) => {
+        const d = Math.abs(geo.x(tt) - px);
+        if (d < bd) {
+          bd = d;
+          best = i;
+        }
+      });
+      setHover(bd < 16 ? best : null);
+    },
+    [geo]
+  );
+
+  const clamp = (v) => Math.max(COST_CLAMP[0], Math.min(COST_CLAMP[1], v));
+  return (
+    <figure className="chart">
+      <figcaption className="chart-head">
+        <h3>Wind: estimated cost per run</h3>
+        <p>
+          A physics estimate, not a measurement. Second by second, your GPS
+          heading is set against the hourly wind (scaled from 10 m to runner
+          height), and Pugh's air-resistance figures give the still-air pace that
+          would cost the same effort. Above the line the wind cost you time;
+          below it a net tailwind gave some back. Median {signed(wind.median_cost, 1)} s/{unit}.
+          See the check below before trusting any one dot.
+        </p>
+      </figcaption>
+      <div className="legend">
+        <span className="legend-item">
+          <svg className="glyph" width="12" height="12" aria-hidden="true">
+            <circle cx="6" cy="6" r="4" fill="var(--series-1)" />
+          </svg>
+          Outdoor run ({runs.length})
+        </span>
+      </div>
+      {!geo ? (
+        <p className="empty">No outdoor runs with weather in this range.</p>
+      ) : (
+        <div className="svg-wrap" onMouseMove={onMove} onMouseLeave={() => setHover(null)}>
+          <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Estimated wind cost per run over time">
+            {[-20, 0, 20, 40].map((v) => (
+              <g key={v}>
+                <line x1={M.left} x2={W - M.right} y1={geo.y(v)} y2={geo.y(v)} className={v === 0 ? "axis" : "grid"} />
+                <text x={M.left - 8} y={geo.y(v)} className="tick" textAnchor="end" dy="0.32em">
+                  {signed(v)}s
+                </text>
+              </g>
+            ))}
+            <text x={W - M.right + 8} y={geo.y(20)} className="end-label" dy="0.32em">
+              cost time
+            </text>
+            <text x={W - M.right + 8} y={geo.y(-10)} className="end-label" dy="0.32em">
+              gave time
+            </text>
+            {hover !== null && (
+              <line x1={geo.x(geo.t[hover])} x2={geo.x(geo.t[hover])} y1={M.top} y2={H - M.bottom} className="crosshair" />
+            )}
+            {runs.map((r, i) =>
+              r.cost === null ? null : (
+                <circle
+                  key={r.uid}
+                  cx={geo.x(geo.t[i])}
+                  cy={geo.y(clamp(r.cost))}
+                  r={hover === i ? 5 : 3.5}
+                  fill="var(--series-1)"
+                  stroke="var(--surface-1)"
+                  strokeWidth="1"
+                  opacity={hover === null || hover === i ? 0.85 : 0.35}
+                />
+              )
+            )}
+            {geo.xt.map((tt, k) => (
+              <text
+                key={k}
+                x={geo.x(tt)}
+                y={H - 8}
+                className="tick"
+                textAnchor={k === 0 ? "start" : k === geo.xt.length - 1 ? "end" : "middle"}
+              >
+                {monthYear(new Date(tt).toISOString().slice(0, 10))}
+              </text>
+            ))}
+          </svg>
+          {hover !== null && (() => {
+            const r = runs[hover];
+            const left = geo.x(geo.t[hover]);
+            return (
+              <div
+                className="tooltip"
+                style={{
+                  left: `${(left / W) * 100}%`,
+                  transform: left > W * 0.6 ? "translate(-104%, 0)" : "translate(4%, 0)",
+                }}
+              >
+                <div className="tt-date">{r.date}</div>
+                <div className="tt-row">
+                  <span className="tt-label">{r.name}</span>
+                </div>
+                <div className="tt-row">
+                  <span className="tt-label">Estimated cost</span>
+                  <span className="tt-val">{signed(r.cost, 0)} s/{unit}</span>
+                </div>
+                <div className="tt-row">
+                  <span className="tt-label">Pace → still-air pace</span>
+                  <span className="tt-val">
+                    {pace(r.pace)} → {pace(r.still_pace)}
+                  </span>
+                </div>
+                <div className="tt-row tt-sep">
+                  <span className="tt-label">Wind at runner height</span>
+                  <span className="tt-val">{fmt(r.wind, 0)} {wind.wind_unit}</span>
+                </div>
+                <div className="tt-row">
+                  <span className="tt-label">Into / with the wind</span>
+                  <span className="tt-val">
+                    {fmt(r.into * 100, 0)}% / {fmt(r.with * 100, 0)}%
+                  </span>
+                </div>
+                <div className="tt-row">
+                  <span className="tt-label">Mean crosswind</span>
+                  <span className="tt-val">{fmt(r.cross, 0)} {wind.wind_unit}</span>
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+      )}
+      <p className="hover-note">
+        Costs beyond {COST_CLAMP[0]} s / +{COST_CLAMP[1]} s are pinned to the panel
+        edge; the tooltip shows the true figure.
+      </p>
+    </figure>
+  );
+}
+
+function WindCheck({ wind }) {
+  const c = wind.check;
+  const rl = wind.run_level;
+  const ci = (pair, d = 2) => `${signed(pair[0], d)} to ${signed(pair[1], d)}`;
+  const cells = [
+    ["Model predicts", `${signed(c.model_pct_per_ms, 1)}%`, "EF per m/s headwind"],
+    ["Your data", `${signed(c.headwind_pct_per_ms, 1)}%`, `95%: ${ci(c.headwind_ci, 1)}`],
+    ["Hills (the control)", `${signed(c.grade_pct_per_pct, 2)}%`, "EF per 1% grade"],
+    [
+      "Windy days, whole runs",
+      rl ? `${signed(rl.pct_per_ms, 1)}%` : "—",
+      rl ? `95%: ${ci(rl.ci, 1)}` : "too few runs",
+    ],
+  ];
+  return (
+    <section className="chart">
+      <div className="chart-head">
+        <h3>Does your data show the wind?</h3>
+        <p>
+          {c.stretches.toLocaleString()} one-minute stretches across {c.runs} steady
+          outdoor runs, each compared with the rest of its own run while
+          controlling for grade and how far into the run it was. The same method
+          picks up hills clearly — so if headwind cost efficiency the way the
+          physics says, it would show. Wind speeds are per m/s at 10 m.
+        </p>
+        <p>
+          <strong>{wind.verdict}</strong>
+        </p>
+      </div>
+      <div className="mini-grid">
+        {cells.map(([label, value, note]) => (
+          <div key={label} className="mini">
+            <span className="stat-label">{label}</span>
+            <span className="mini-value">{value}</span>
+            <span className="stat-note">{note}</span>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function WindTable({ runs, wind, unit }) {
+  const top = [...runs].filter((r) => r.cost !== null).sort((a, b) => b.cost - a.cost);
+  const rows = [...top.slice(0, 5), ...top.slice(-5).reverse()];
+  if (!rows.length) return null;
+  return (
+    <div className="table-wrap">
+      <table>
+        <caption>
+          The five runs the wind estimate says cost most, and the five it says
+          it helped most, in the selected range. Physics estimate, an upper bound
+          — see the check above. Wind at runner height.
+        </caption>
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Run</th>
+            <th className="num">Wind ({wind.wind_unit})</th>
+            <th className="num">Into wind</th>
+            <th className="num">Pace</th>
+            <th className="num">Still-air pace</th>
+            <th className="num">Est. cost (s/{unit})</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={`${r.uid}-${i}`}>
+              <td>{r.date}</td>
+              <td>{r.name}</td>
+              <td className="num">{fmt(r.wind, 0)}</td>
+              <td className="num">{fmt(r.into * 100, 0)}%</td>
+              <td className="num">{pace(r.pace)}</td>
+              <td className="num">{pace(r.still_pace)}</td>
+              <td className="num">{signed(r.cost, 0)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 // ── Table view — the relief for sub-3:1 series and the a11y fallback ──────────
 
 function TableView({ rows, unit }) {
@@ -1526,6 +1786,7 @@ function App() {
   const fitness = useMemo(() => since(D.fitness), [cutoff]);
   const runs = useMemo(() => since(D.decoupling), [cutoff]);
   const wx = useMemo(() => since(D.weather || []), [cutoff]);
+  const windRuns = useMemo(() => since(D.wind ? D.wind.runs : []), [cutoff]);
 
   const latest = rows[rows.length - 1] || {};
   const windowTotal = rows.reduce((a, r) => a + (r.daily ?? 0), 0);
@@ -1623,6 +1884,13 @@ function App() {
           <HeatChart runs={wx} heat={D.heat} />
           <HeatBands heat={D.heat} />
           <ConditionsChart runs={wx} heat={D.heat} />
+        </>
+      )}
+      {D.wind && (
+        <>
+          <WindChart runs={windRuns} wind={D.wind} unit={D.unit} />
+          <WindCheck wind={D.wind} />
+          <WindTable runs={windRuns} wind={D.wind} unit={D.unit} />
         </>
       )}
       <CoverageChart coverage={D.coverage} unit={D.unit} />
